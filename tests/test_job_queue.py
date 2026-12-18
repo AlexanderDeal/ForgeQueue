@@ -69,3 +69,24 @@ def test_parse_message_rejects_malformed_fields(fields: dict[str, str] | None) -
         parse_message("7-0", fields)
 
     assert exc_info.value.message_id == "7-0"
+
+
+def test_in_memory_unacknowledged_message_is_reclaimable_once_idle() -> None:
+    queue = InMemoryJobQueue()
+    message_id = queue.enqueue(uuid4())
+    delivered = queue.dequeue("crashed-worker")
+
+    assert queue.recover_stale("rescuer", min_idle_ms=60_000) is None
+    assert queue.recover_stale("rescuer", min_idle_ms=0) == delivered
+    assert set(queue.pending) == {message_id}
+
+
+def test_in_memory_acknowledged_message_is_not_reclaimable() -> None:
+    queue = InMemoryJobQueue()
+    message_id = queue.enqueue(uuid4())
+    queue.dequeue("worker-1")
+
+    queue.acknowledge(message_id)
+
+    assert queue.pending == {}
+    assert queue.recover_stale("rescuer", min_idle_ms=0) is None

@@ -1,10 +1,13 @@
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 from uuid import UUID
 
 from redis import Redis
 from redis.exceptions import ResponseError
+
+from app.dead_letter import DeadLetter, decode_dead_letter, encode_dead_letter
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,21 @@ class JobQueueProtocol(Protocol):
         self, consumer: str, min_idle_ms: int = 60_000
     ) -> QueueMessage | None: ...
 
+    def dead_letter(self, entry: DeadLetter) -> str:
+        """Record entry in the dead-letter stream and settle its original message.
+
+        Both happen together or not at all. Returns the dead-letter entry ID.
+        """
+        ...
+
+    def list_dead_letters(
+        self, count: int = 100, after: str | None = None
+    ) -> list[DeadLetter]:
+        """Return up to count entries, oldest first, after the given entry ID."""
+        ...
+
+    def get_dead_letter(self, dead_letter_id: str) -> DeadLetter | None: ...
+
 
 class RedisJobQueue:
     def __init__(
@@ -62,10 +80,12 @@ class RedisJobQueue:
         client: Redis,
         stream: str = "forgequeue:jobs",
         group: str = "forgequeue-workers",
+        dead_letter_stream: str | None = None,
     ) -> None:
         self._client = client
         self._stream = stream
         self._group = group
+        self._dead_letter_stream = dead_letter_stream or f"{stream}:dead"
         try:
             self._client.xgroup_create(stream, group, id="0", mkstream=True)
         except ResponseError as exc:
@@ -79,6 +99,10 @@ class RedisJobQueue:
     @property
     def group(self) -> str:
         return self._group
+
+    @property
+    def dead_letter_stream(self) -> str:
+        return self._dead_letter_stream
 
     def enqueue(self, job_id: UUID, attempt: int = 0) -> str:
         return str(
@@ -122,11 +146,59 @@ class RedisJobQueue:
         message_id, fields = messages[0]
         return parse_message(message_id, fields)
 
+    def dead_letter(self, entry: DeadLetter) -> str:
+        # MULTI/EXEC runs both commands with no other client's commands in
+        # between, and neither runs if the connection drops before EXEC. It
+        # does not roll back: if XADD failed at execution time (only possible
+        # if the dead-letter key held another data type), XACK would still
+        # run. XACK of an already-acknowledged message is a no-op, so a
+        # retried call still records the entry.
+        #
+        # The dead-letter stream has no MAXLEN: trimming would silently
+        # delete the entries it exists to keep. Its growth should alert.
+        pipeline = self._client.pipeline(transaction=True)
+        pipeline.xadd(self._dead_letter_stream, encode_dead_letter(entry))
+        pipeline.xack(self._stream, self._group, entry.original_message_id)
+        dead_letter_id, _ = pipeline.execute()
+        return str(dead_letter_id)
+
+    def list_dead_letters(
+        self, count: int = 100, after: str | None = None
+    ) -> list[DeadLetter]:
+        # "(" makes the range start exclusive, so paging never repeats an entry.
+        start = f"({after}" if after is not None else "-"
+        entries = self._client.xrange(self._dead_letter_stream, min=start, max="+", count=count)
+        return [decode_dead_letter(str(entry_id), fields) for entry_id, fields in entries]
+
+    def get_dead_letter(self, dead_letter_id: str) -> DeadLetter | None:
+        entries = self._client.xrange(
+            self._dead_letter_stream, min=dead_letter_id, max=dead_letter_id, count=1
+        )
+        if not entries:
+            return None
+        entry_id, fields = entries[0]
+        return decode_dead_letter(str(entry_id), fields)
+
+
+def _stream_id_key(entry_id: str) -> tuple[int, int]:
+    milliseconds, _, sequence = entry_id.partition("-")
+    return int(milliseconds), int(sequence or 0)
+
 
 class InMemoryJobQueue:
+    """A single-process stand-in for RedisJobQueue used in unit tests.
+
+    It models the consumer group's pending list: a dequeued message stays
+    pending until it is acknowledged or dead-lettered, and recover_stale
+    returns pending messages that have been idle for min_idle_ms.
+    """
+
     def __init__(self) -> None:
         self.messages: list[QueueMessage] = []
+        self.pending: dict[str, QueueMessage] = {}
         self.acknowledged: list[str] = []
+        self.dead_letters: list[DeadLetter] = []
+        self._delivered_at: dict[str, float] = {}
         self._next_id = 1
 
     def enqueue(self, job_id: UUID, attempt: int = 0) -> str:
@@ -137,13 +209,50 @@ class InMemoryJobQueue:
 
     def dequeue(self, consumer: str, timeout_ms: int = 5000) -> QueueMessage | None:
         del consumer, timeout_ms
-        return self.messages.pop(0) if self.messages else None
+        if not self.messages:
+            return None
+        message = self.messages.pop(0)
+        self._mark_delivered(message)
+        return message
 
     def acknowledge(self, message_id: str) -> None:
         self.acknowledged.append(message_id)
+        self.pending.pop(message_id, None)
+        self._delivered_at.pop(message_id, None)
 
     def recover_stale(
         self, consumer: str, min_idle_ms: int = 60_000
     ) -> QueueMessage | None:
-        del consumer, min_idle_ms
+        del consumer
+        now = time.monotonic()
+        for message_id, message in self.pending.items():
+            if (now - self._delivered_at[message_id]) * 1000 >= min_idle_ms:
+                self._mark_delivered(message)
+                return message
         return None
+
+    def dead_letter(self, entry: DeadLetter) -> str:
+        dead_letter_id = f"{len(self.dead_letters) + 1}-0"
+        self.dead_letters.append(replace(entry, dead_letter_id=dead_letter_id))
+        self.acknowledge(entry.original_message_id)
+        return dead_letter_id
+
+    def list_dead_letters(
+        self, count: int = 100, after: str | None = None
+    ) -> list[DeadLetter]:
+        entries = self.dead_letters
+        if after is not None:
+            entries = [
+                e for e in entries if _stream_id_key(e.dead_letter_id) > _stream_id_key(after)
+            ]
+        return entries[:count]
+
+    def get_dead_letter(self, dead_letter_id: str) -> DeadLetter | None:
+        for entry in self.dead_letters:
+            if entry.dead_letter_id == dead_letter_id:
+                return entry
+        return None
+
+    def _mark_delivered(self, message: QueueMessage) -> None:
+        self.pending[message.message_id] = message
+        self._delivered_at[message.message_id] = time.monotonic()
