@@ -1,6 +1,13 @@
 from uuid import uuid4
 
-from app.job_queue import InMemoryJobQueue
+import pytest
+
+from app.job_queue import (
+    InMemoryJobQueue,
+    MalformedMessageError,
+    QueueMessage,
+    parse_message,
+)
 
 
 def test_in_memory_queue_preserves_job_and_attempt() -> None:
@@ -30,3 +37,35 @@ def test_in_memory_queue_records_acknowledgements_and_unique_ids() -> None:
 
 def test_in_memory_queue_returns_none_when_empty() -> None:
     assert InMemoryJobQueue().dequeue("worker-1", timeout_ms=0) is None
+
+
+def test_parse_message_reads_job_id_and_attempt() -> None:
+    job_id = uuid4()
+
+    message = parse_message("1-0", {"job_id": str(job_id), "attempt": "2"})
+
+    assert message == QueueMessage("1-0", job_id, 2)
+
+
+def test_parse_message_defaults_missing_attempt_to_zero() -> None:
+    job_id = uuid4()
+
+    assert parse_message("1-0", {"job_id": str(job_id)}).attempt == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"job_id": "not-a-uuid"},
+        {"job_id": str(uuid4()), "attempt": "two"},
+        {"job_id": str(uuid4()), "attempt": "-1"},
+        None,
+    ],
+    ids=["missing-job-id", "invalid-uuid", "non-integer-attempt", "negative-attempt", "no-fields"],
+)
+def test_parse_message_rejects_malformed_fields(fields: dict[str, str] | None) -> None:
+    with pytest.raises(MalformedMessageError) as exc_info:
+        parse_message("7-0", fields)
+
+    assert exc_info.value.message_id == "7-0"

@@ -4,11 +4,11 @@ from uuid import UUID, uuid4
 import pytest
 from PIL import Image
 
-from app.job_queue import InMemoryJobQueue, QueueMessage
+from app.job_queue import InMemoryJobQueue, MalformedMessageError, QueueMessage
 from app.job_service import JobService
 from app.job_store import JobStore
 from app.models import Job, JobStatus
-from app.worker import handle_message, retry_delay_seconds
+from app.worker import PollOutcome, handle_message, poll_once, retry_delay_seconds
 
 MAX_ATTEMPTS = 3
 
@@ -251,3 +251,87 @@ def test_unavailable_job_store_leaves_message_unacknowledged(
 )
 def test_retry_delay_is_exponential_and_capped(attempt: int, expected: int) -> None:
     assert retry_delay_seconds(attempt) == expected
+
+
+class ScriptedQueue(InMemoryJobQueue):
+    """In-memory queue whose dequeue and reclaim results are set by the test."""
+
+    def __init__(
+        self,
+        dequeued: QueueMessage | Exception | None = None,
+        reclaimed: QueueMessage | Exception | None = None,
+    ) -> None:
+        super().__init__()
+        self._dequeued = dequeued
+        self._reclaimed = reclaimed
+
+    @staticmethod
+    def _deliver(result: QueueMessage | Exception | None) -> QueueMessage | None:
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def dequeue(self, consumer: str, timeout_ms: int = 5000) -> QueueMessage | None:
+        return self._deliver(self._dequeued)
+
+    def recover_stale(
+        self, consumer: str, min_idle_ms: int = 60_000
+    ) -> QueueMessage | None:
+        return self._deliver(self._reclaimed)
+
+
+def test_poll_once_hands_new_message_to_handler() -> None:
+    message = QueueMessage("m-1", uuid4())
+    handled: list[QueueMessage] = []
+
+    outcome = poll_once(ScriptedQueue(dequeued=message), "worker-1", handled.append)
+
+    assert outcome is PollOutcome.HANDLED
+    assert handled == [message]
+
+
+def test_poll_once_reclaims_stale_message_when_no_new_message() -> None:
+    message = QueueMessage("m-1", uuid4())
+    handled: list[QueueMessage] = []
+
+    outcome = poll_once(ScriptedQueue(reclaimed=message), "worker-1", handled.append)
+
+    assert outcome is PollOutcome.HANDLED
+    assert handled == [message]
+
+
+def test_poll_once_reports_idle_when_nothing_to_do() -> None:
+    handled: list[QueueMessage] = []
+
+    assert poll_once(ScriptedQueue(), "worker-1", handled.append) is PollOutcome.IDLE
+    assert handled == []
+
+
+@pytest.mark.parametrize("source", ["dequeued", "reclaimed"])
+def test_poll_once_acknowledges_malformed_message_without_crashing(source: str) -> None:
+    error = MalformedMessageError("9-0", {"job_id": "garbage"})
+    queue = ScriptedQueue(**{source: error})
+    handled: list[QueueMessage] = []
+
+    assert poll_once(queue, "worker-1", handled.append) is PollOutcome.HANDLED
+    assert queue.acknowledged == ["9-0"]
+    assert handled == []
+
+
+def test_poll_once_reports_handler_error_and_leaves_message_pending() -> None:
+    queue = ScriptedQueue(dequeued=QueueMessage("m-1", uuid4()))
+
+    def failing_handler(message: QueueMessage) -> None:
+        raise ConnectionError("database unavailable")
+
+    outcome = poll_once(queue, "worker-1", failing_handler)
+
+    assert outcome is PollOutcome.HANDLER_FAILED
+    assert queue.acknowledged == []
+
+
+def test_poll_once_propagates_queue_errors() -> None:
+    queue = ScriptedQueue(dequeued=ConnectionError("redis unavailable"))
+
+    with pytest.raises(ConnectionError):
+        poll_once(queue, "worker-1", lambda message: None)

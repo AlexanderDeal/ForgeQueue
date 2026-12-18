@@ -4,11 +4,17 @@ import signal
 import socket
 import time
 from collections.abc import Callable
+from enum import Enum
 from pathlib import Path
 
 from app.database import create_database_engine
 from app.database_job_store import DatabaseJobStore
-from app.job_queue import JobQueueProtocol, QueueMessage, RedisJobQueue
+from app.job_queue import (
+    JobQueueProtocol,
+    MalformedMessageError,
+    QueueMessage,
+    RedisJobQueue,
+)
 from app.job_service import JobNotFoundError, JobService
 from app.models import JobStatus
 from app.redis_client import create_redis_client
@@ -22,6 +28,7 @@ logger = logging.getLogger("forgequeue.worker")
 
 
 THUMBNAIL_SIZE = (200, 200)
+ERROR_PAUSE_SECONDS = 1
 
 
 def output_path_for(input_path: Path, job_id: object, result_dir: Path) -> Path:
@@ -104,6 +111,54 @@ def settle_failed_attempt(
     queue.acknowledge(message.message_id)
 
 
+class PollOutcome(Enum):
+    IDLE = "idle"
+    HANDLED = "handled"
+    HANDLER_FAILED = "handler_failed"
+
+
+def poll_once(
+    queue: JobQueueProtocol,
+    consumer: str,
+    handle: Callable[[QueueMessage], None],
+) -> PollOutcome:
+    """Fetch and handle at most one message.
+
+    A malformed message is acknowledged so it cannot be redelivered forever.
+    An error from the handler is logged rather than raised, which leaves the
+    message pending for a later reclaim; the HANDLER_FAILED outcome lets the
+    caller back off instead of draining the stream while a dependency such as
+    PostgreSQL is down. Errors from the queue itself, such as Redis being
+    unreachable, propagate to the caller.
+    """
+    try:
+        message = queue.dequeue(consumer)
+        if message is None:
+            message = queue.recover_stale(consumer)
+    except MalformedMessageError as exc:
+        logger.error(
+            "malformed_message_discarded message_id=%s fields=%r",
+            exc.message_id,
+            exc.fields,
+        )
+        queue.acknowledge(exc.message_id)
+        return PollOutcome.HANDLED
+
+    if message is None:
+        return PollOutcome.IDLE
+
+    try:
+        handle(message)
+    except Exception:
+        logger.exception(
+            "message_left_pending message_id=%s job_id=%s",
+            message.message_id,
+            message.job_id,
+        )
+        return PollOutcome.HANDLER_FAILED
+    return PollOutcome.HANDLED
+
+
 def run_worker() -> None:
     engine = create_database_engine()
     redis_client = create_redis_client()
@@ -113,6 +168,9 @@ def run_worker() -> None:
     max_attempts = int(os.getenv("FORGEQUEUE_MAX_ATTEMPTS", "3"))
     result_dir = Path(os.getenv("FORGEQUEUE_RESULT_DIR", "storage/results"))
     stopping = False
+
+    def handle(message: QueueMessage) -> None:
+        handle_message(message, service, queue, max_attempts, result_dir)
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal stopping
@@ -125,12 +183,15 @@ def run_worker() -> None:
     logger.info("worker_started consumer=%s", consumer)
     try:
         while not stopping:
-            message = queue.dequeue(consumer)
-            if message is None:
-                message = queue.recover_stale(consumer)
-                if message is None:
-                    continue
-            handle_message(message, service, queue, max_attempts, result_dir)
+            try:
+                outcome = poll_once(queue, consumer, handle)
+            except Exception:
+                # Keep the process alive through Redis outages.
+                logger.exception("poll_failed consumer=%s", consumer)
+                outcome = PollOutcome.HANDLER_FAILED
+            if outcome is PollOutcome.HANDLER_FAILED:
+                # Pause so a broken dependency is not hit in a tight loop.
+                time.sleep(ERROR_PAUSE_SECONDS)
     except KeyboardInterrupt:
         logger.info("worker_stopping")
     finally:

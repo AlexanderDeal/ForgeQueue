@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
@@ -11,6 +12,36 @@ class QueueMessage:
     message_id: str
     job_id: UUID
     attempt: int = 0
+
+
+class MalformedMessageError(Exception):
+    """A delivered stream entry that cannot be turned into a QueueMessage.
+
+    It carries the entry ID so the caller can still settle the delivery.
+    """
+
+    def __init__(self, message_id: str, fields: Mapping[str, str] | None) -> None:
+        self.message_id = message_id
+        self.fields = dict(fields) if fields is not None else None
+        super().__init__(f"Malformed queue message {message_id}: {self.fields!r}")
+
+
+def parse_message(message_id: str, fields: Mapping[str, str] | None) -> QueueMessage:
+    if fields is None:
+        # Redis before 7.0 returns a claimed entry with no body if the entry
+        # was deleted from the stream while it was pending.
+        raise MalformedMessageError(str(message_id), fields)
+    try:
+        attempt = int(fields.get("attempt", 0))
+        if attempt < 0:
+            raise ValueError(f"negative attempt {attempt}")
+        return QueueMessage(
+            message_id=str(message_id),
+            job_id=UUID(str(fields["job_id"])),
+            attempt=attempt,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MalformedMessageError(str(message_id), fields) from exc
 
 
 class JobQueueProtocol(Protocol):
@@ -61,11 +92,7 @@ class RedisJobQueue:
             return None
         _, messages = response[0]
         message_id, fields = messages[0]
-        return QueueMessage(
-            message_id=str(message_id),
-            job_id=UUID(str(fields["job_id"])),
-            attempt=int(fields.get("attempt", 0)),
-        )
+        return parse_message(message_id, fields)
 
     def acknowledge(self, message_id: str) -> None:
         self._client.xack(self._stream, self._group, message_id)
@@ -85,11 +112,7 @@ class RedisJobQueue:
         if not messages:
             return None
         message_id, fields = messages[0]
-        return QueueMessage(
-            message_id=str(message_id),
-            job_id=UUID(str(fields["job_id"])),
-            attempt=int(fields.get("attempt", 0)),
-        )
+        return parse_message(message_id, fields)
 
 
 class InMemoryJobQueue:
