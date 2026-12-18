@@ -126,3 +126,18 @@ def test_update_job_for_unpersisted_job_raises_key_error_with_uuid() -> None:
     assert exc_info.value.args == (job.id,)
 
     engine.dispose()
+
+
+@pytest.mark.parametrize("status", list(JobStatus))
+def test_orm_status_constraint_accepts_every_job_status(status: JobStatus) -> None:
+    # SQLite enforces the CHECK constraint declared on the ORM model, so this
+    # fails if a JobStatus value is added without updating the model.
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    store = DatabaseJobStore(engine)
+    job = Job(input_path=Path("storage/uploads/input.png"), status=status)
+
+    store.add_job(job)
+
+    assert store.get(job.id).status is status
+    engine.dispose()

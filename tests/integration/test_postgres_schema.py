@@ -20,10 +20,12 @@ from sqlalchemy.exc import IntegrityError
 
 from app.database_job_store import DatabaseJobStore
 from app.database_models import Base, JobAttemptRecord
-from app.models import AttemptOutcome, Job
+from app.models import AttemptOutcome, Job, JobStatus
 from tests.conftest import alembic_config
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+# The revision before DEAD_LETTERED was added to the jobs status constraint.
+PRE_DEAD_LETTER_REVISION = "a5d46d7ec49d"
 
 
 def saved_job(engine: Engine) -> Job:
@@ -118,3 +120,37 @@ def test_concurrent_attempt_starts_get_distinct_numbers(clean_postgres: Engine) 
     assert sorted(numbers) == list(range(1, total + 1))
     assert [a.outcome for a in attempts].count(None) == 1
     assert [a.outcome for a in attempts].count(AttemptOutcome.ABANDONED) == total - 1
+
+
+@pytest.mark.parametrize("status", list(JobStatus))
+def test_database_accepts_every_job_status(
+    clean_postgres: Engine, status: JobStatus
+) -> None:
+    # compare_metadata does not compare CHECK constraint contents, so this is
+    # what catches a JobStatus value missing from the migrated constraint.
+    store = DatabaseJobStore(clean_postgres)
+    job = Job(input_path=Path("storage/uploads/input.png"), status=status)
+
+    store.add_job(job)
+
+    assert store.get(job.id).status is status
+
+
+def test_status_downgrade_converts_dead_lettered_jobs_to_failed(
+    clean_postgres: Engine,
+) -> None:
+    store = DatabaseJobStore(clean_postgres)
+    job = Job(input_path=Path("storage/uploads/input.png"), status=JobStatus.DEAD_LETTERED)
+    store.add_job(job)
+    config = alembic_config()
+
+    command.downgrade(config, PRE_DEAD_LETTER_REVISION)
+    try:
+        with clean_postgres.connect() as connection:
+            status = connection.scalar(
+                text("SELECT status FROM jobs WHERE id = :id"), {"id": job.id}
+            )
+    finally:
+        command.upgrade(config, "head")
+
+    assert status == JobStatus.FAILED.value

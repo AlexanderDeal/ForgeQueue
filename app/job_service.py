@@ -4,7 +4,13 @@ from uuid import UUID
 
 from app.image_processor import create_thumbnail
 from app.job_store import JobStoreProtocol
-from app.models import AttemptOutcome, Job, JobAttempt, JobStatus
+from app.models import (
+    AttemptOutcome,
+    InvalidJobTransitionError,
+    Job,
+    JobAttempt,
+    JobStatus,
+)
 
 
 class JobNotFoundError(Exception):
@@ -48,10 +54,16 @@ class JobService:
         attempt failed before processing began, PROCESSING or FAILED after a
         failed or crashed attempt, or RETRYING if a worker crashed halfway
         through a previous reset. QUEUED is left unchanged.
+
+        Terminal states raise InvalidJobTransitionError. DEAD_LETTERED is
+        rejected even though the state machine allows DEAD_LETTERED -> QUEUED,
+        because that transition is reserved for an explicit operator replay.
         """
         job = self.get_job(job_id)
         if job.status is JobStatus.QUEUED:
             return job
+        if job.status in {JobStatus.COMPLETED, JobStatus.DEAD_LETTERED}:
+            raise InvalidJobTransitionError(job.status, JobStatus.QUEUED)
         if job.status in {JobStatus.PROCESSING, JobStatus.FAILED}:
             job.transition_to(JobStatus.RETRYING)
             self._store.update_job(job)

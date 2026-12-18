@@ -12,6 +12,9 @@ class JobStatus(Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     RETRYING = "RETRYING"
+    # Retries are exhausted or the job can never succeed. Only an explicit
+    # replay moves it back to QUEUED.
+    DEAD_LETTERED = "DEAD_LETTERED"
 
     
 @dataclass
@@ -35,7 +38,8 @@ class Job:
             },
             JobStatus.RETRYING: {JobStatus.QUEUED, JobStatus.FAILED},
             JobStatus.COMPLETED: set(),
-            JobStatus.FAILED: {JobStatus.RETRYING},
+            JobStatus.FAILED: {JobStatus.RETRYING, JobStatus.DEAD_LETTERED},
+            JobStatus.DEAD_LETTERED: {JobStatus.QUEUED},
         }
 
         if new_status not in valid_transitions[self.status]:

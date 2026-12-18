@@ -73,3 +73,55 @@ class TestJob:
             job.transition_to(new_status=JobStatus.PROCESSING)
 
         assert job.status == JobStatus.COMPLETED
+
+
+def dead_lettered_job(tmp_path: Path) -> Job:
+    job = Job(tmp_path / "image.png")
+    job.transition_to(JobStatus.QUEUED)
+    job.transition_to(JobStatus.PROCESSING)
+    job.transition_to(JobStatus.FAILED)
+    job.transition_to(JobStatus.DEAD_LETTERED)
+    return job
+
+
+def test_failed_job_can_be_dead_lettered(tmp_path: Path) -> None:
+    assert dead_lettered_job(tmp_path).status is JobStatus.DEAD_LETTERED
+
+
+def test_dead_lettered_job_can_be_requeued_for_replay(tmp_path: Path) -> None:
+    job = dead_lettered_job(tmp_path)
+
+    job.transition_to(JobStatus.QUEUED)
+
+    assert job.status is JobStatus.QUEUED
+
+
+@pytest.mark.parametrize(
+    "target",
+    [JobStatus.PROCESSING, JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.RETRYING],
+)
+def test_dead_lettered_job_only_leaves_by_replay(
+    tmp_path: Path, target: JobStatus
+) -> None:
+    job = dead_lettered_job(tmp_path)
+
+    with pytest.raises(InvalidJobTransitionError):
+        job.transition_to(target)
+
+    assert job.status is JobStatus.DEAD_LETTERED
+
+
+@pytest.mark.parametrize(
+    "path",
+    [[], [JobStatus.QUEUED], [JobStatus.QUEUED, JobStatus.PROCESSING]],
+    ids=["pending", "queued", "processing"],
+)
+def test_only_failed_jobs_can_be_dead_lettered(
+    tmp_path: Path, path: list[JobStatus]
+) -> None:
+    job = Job(tmp_path / "image.png")
+    for status in path:
+        job.transition_to(status)
+
+    with pytest.raises(InvalidJobTransitionError):
+        job.transition_to(JobStatus.DEAD_LETTERED)

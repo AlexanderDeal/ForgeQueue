@@ -21,7 +21,16 @@ The `jobs` table contains one row for each image-processing job.
 | `updated_at` | `TIMESTAMPTZ` | No | UTC time of the latest state change |
 
 The schema is managed by Alembic. Its status check constraint currently permits
-`PENDING`, `QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`, and `RETRYING`.
+`PENDING`, `QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`, `RETRYING`, and
+`DEAD_LETTERED`. Alembic's autogenerate comparison does not inspect CHECK
+constraint contents, so tests insert every `JobStatus` value into both SQLite
+(using the ORM model's constraint) and PostgreSQL (using the migrated one).
+
+`DEAD_LETTERED` means a job's retries are exhausted or it can never succeed.
+It is entered only from `FAILED`, so an error is always recorded first, and it
+is left only by an explicit replay back to `QUEUED`. Downgrading the migration
+that added it converts `DEAD_LETTERED` jobs to `FAILED`, because the earlier
+constraint would otherwise reject them and the rollback would fail.
 
 ## Job attempts table
 

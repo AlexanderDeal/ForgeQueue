@@ -23,7 +23,7 @@ class JobRecord(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('PENDING', 'QUEUED', 'PROCESSING', 'COMPLETED', "
-            "'FAILED', 'RETRYING')",
+            "'FAILED', 'RETRYING', 'DEAD_LETTERED')",
             name="ck_jobs_status",
         ),
     )

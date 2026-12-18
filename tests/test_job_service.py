@@ -132,3 +132,15 @@ def test_attempts_are_recorded_through_service(tmp_path: Path) -> None:
     assert recorded.outcome is AttemptOutcome.SUCCEEDED
     assert recorded.finished_at is not None
     assert recorded.finished_at >= recorded.started_at
+
+
+def test_reset_to_queued_does_not_resurrect_dead_lettered_job(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.queue_job(service.create_job(tmp_path / "input.png").id)
+    job.transition_to(JobStatus.FAILED)
+    job.transition_to(JobStatus.DEAD_LETTERED)
+
+    with pytest.raises(InvalidJobTransitionError):
+        service.reset_to_queued(job.id)
+
+    assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED

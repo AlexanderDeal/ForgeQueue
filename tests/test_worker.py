@@ -398,3 +398,18 @@ def test_poll_once_propagates_queue_errors() -> None:
 
     with pytest.raises(ConnectionError):
         poll_once(queue, "worker-1", lambda message: None)
+
+
+def test_message_for_dead_lettered_job_is_acknowledged_without_processing(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    job.transition_to(JobStatus.FAILED)
+    job.transition_to(JobStatus.DEAD_LETTERED)
+
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
+    assert service.get_attempts(job.id) == []
+    assert queue.acknowledged == ["m-1"]
+    assert queue.messages == []

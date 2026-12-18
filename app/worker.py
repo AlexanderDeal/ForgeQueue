@@ -78,6 +78,13 @@ def handle_message(
         logger.info("duplicate_job_ignored job_id=%s", job.id)
         return
 
+    if job.status is JobStatus.DEAD_LETTERED:
+        # A stale delivery, such as a reclaimed duplicate. Only an explicit
+        # replay may bring a dead-lettered job back.
+        queue.acknowledge(message.message_id)
+        logger.warning("dead_lettered_job_ignored job_id=%s", job.id)
+        return
+
     # Failures in these two calls come from the job store, so they propagate
     # and leave the message pending rather than consuming a retry.
     job = service.reset_to_queued(job.id)
