@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from PIL import Image
@@ -159,6 +160,89 @@ def test_persistently_failing_job_is_attempted_max_attempts_times(
     assert service.get_job(job.id).status is JobStatus.FAILED
     assert queue.acknowledged == ["1", "2", "3"]
     assert sleep.calls == [1, 2]
+
+
+def test_message_for_unknown_job_is_acknowledged_without_crashing(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    message = QueueMessage("m-1", uuid4())
+
+    handle(message, service, queue, tmp_path, sleep)
+
+    assert queue.acknowledged == ["m-1"]
+    assert queue.messages == []
+    assert sleep.calls == []
+
+
+def unwritable_result_dir(tmp_path: Path) -> Path:
+    # A regular file where the result directory should be makes mkdir fail
+    # before the job reaches PROCESSING, like a misconfigured volume would.
+    (tmp_path / "results").write_text("not a directory")
+    return tmp_path
+
+
+def test_failure_before_processing_starts_is_retried(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    unwritable_result_dir(tmp_path)
+
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.QUEUED
+    assert [(m.job_id, m.attempt) for m in queue.messages] == [(job.id, 1)]
+    assert queue.acknowledged == ["m-1"]
+
+
+def test_failure_before_processing_starts_on_final_attempt_marks_job_failed(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    unwritable_result_dir(tmp_path)
+
+    handle(
+        QueueMessage("m-1", job.id, attempt=MAX_ATTEMPTS - 1),
+        service,
+        queue,
+        tmp_path,
+        sleep,
+    )
+
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.FAILED
+    assert job.error
+    assert queue.messages == []
+    assert queue.acknowledged == ["m-1"]
+
+
+def test_reclaimed_job_left_retrying_by_crashed_worker_is_completed(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    job.transition_to(JobStatus.PROCESSING)
+    job.transition_to(JobStatus.RETRYING)
+
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.COMPLETED
+    assert queue.acknowledged == ["m-1"]
+
+
+class UnavailableStore(JobStore):
+    def get(self, job_id: UUID) -> Job | None:
+        raise ConnectionError("database unavailable")
+
+
+def test_unavailable_job_store_leaves_message_unacknowledged(
+    queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    service = JobService(UnavailableStore())
+
+    with pytest.raises(ConnectionError):
+        handle(QueueMessage("m-1", uuid4()), service, queue, tmp_path, sleep)
+
+    assert queue.acknowledged == []
+    assert queue.messages == []
 
 
 @pytest.mark.parametrize(

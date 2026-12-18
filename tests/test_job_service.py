@@ -75,3 +75,45 @@ class TestJobService:
         assert job.status is JobStatus.COMPLETED
         assert job.output_path == output_path
         assert output_path.read_bytes() == original_output
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        [],
+        [JobStatus.PROCESSING],
+        [JobStatus.PROCESSING, JobStatus.FAILED],
+        [JobStatus.PROCESSING, JobStatus.RETRYING],
+    ],
+    ids=["queued", "processing", "failed", "retrying"],
+)
+def test_reset_to_queued_recovers_any_unfinished_state(
+    tmp_path: Path, path: list[JobStatus]
+) -> None:
+    service = JobService(JobStore())
+    job = service.queue_job(service.create_job(tmp_path / "input.png").id)
+    for status in path:
+        job.transition_to(status)
+
+    reset = service.reset_to_queued(job.id)
+
+    assert reset.status is JobStatus.QUEUED
+
+
+def test_reset_to_queued_rejects_completed_job(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.queue_job(service.create_job(tmp_path / "input.png").id)
+    job.transition_to(JobStatus.PROCESSING)
+    job.transition_to(JobStatus.COMPLETED)
+
+    with pytest.raises(InvalidJobTransitionError):
+        service.reset_to_queued(job.id)
+
+
+def test_fail_job_records_error(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.queue_job(service.create_job(tmp_path / "input.png").id)
+
+    failed = service.fail_job(job.id, "disk full")
+
+    assert failed.status is JobStatus.FAILED
+    assert failed.error == "disk full"

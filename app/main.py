@@ -137,7 +137,7 @@ async def create_job(
     try:
         queue.enqueue(job.id)
     except Exception as exc:
-        service.fail_queued_job(job.id, str(exc))
+        service.fail_job(job.id, str(exc))
         input_path.unlink(missing_ok=True)
         raise
 

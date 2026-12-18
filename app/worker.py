@@ -9,7 +9,7 @@ from pathlib import Path
 from app.database import create_database_engine
 from app.database_job_store import DatabaseJobStore
 from app.job_queue import JobQueueProtocol, QueueMessage, RedisJobQueue
-from app.job_service import JobService
+from app.job_service import JobNotFoundError, JobService
 from app.models import JobStatus
 from app.redis_client import create_redis_client
 
@@ -44,33 +44,64 @@ def handle_message(
     """Process one delivered message and settle it on the queue.
 
     Every path that returns normally acknowledges the message. A message is
-    left unacknowledged only if this function raises, in which case it stays
-    in the consumer group's pending list and is reclaimed later.
+    left unacknowledged only if this function raises, which happens when the
+    job store itself cannot be read or written. The message then stays in the
+    consumer group's pending list and is reclaimed later.
     """
     try:
         job = service.get_job(message.job_id)
-        if job.status is JobStatus.COMPLETED:
-            queue.acknowledge(message.message_id)
-            logger.info("duplicate_job_ignored job_id=%s", job.id)
-            return
-        if job.status in {JobStatus.PROCESSING, JobStatus.FAILED}:
-            job = service.retry_job(job.id)
+    except JobNotFoundError:
+        # Retrying cannot create the missing row, so this message can never
+        # succeed. Acknowledge it rather than letting it crash workers.
+        logger.error(
+            "job_not_found_message_discarded job_id=%s message_id=%s",
+            message.job_id,
+            message.message_id,
+        )
+        queue.acknowledge(message.message_id)
+        return
+
+    if job.status is JobStatus.COMPLETED:
+        queue.acknowledge(message.message_id)
+        logger.info("duplicate_job_ignored job_id=%s", job.id)
+        return
+
+    try:
+        job = service.reset_to_queued(job.id)
         output_path = output_path_for(job.input_path, job.id, result_dir)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         service.process_job(job.id, output_path, THUMBNAIL_SIZE)
-        queue.acknowledge(message.message_id)
-        logger.info("job_completed job_id=%s", job.id)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "job_failed job_id=%s attempt=%s",
             message.job_id,
             message.attempt + 1,
         )
-        if message.attempt + 1 < max_attempts:
-            service.retry_job(message.job_id)
-            sleep(retry_delay_seconds(message.attempt))
-            queue.enqueue(message.job_id, message.attempt + 1)
-        queue.acknowledge(message.message_id)
+        settle_failed_attempt(message, service, queue, max_attempts, str(exc), sleep)
+        return
+
+    queue.acknowledge(message.message_id)
+    logger.info("job_completed job_id=%s", job.id)
+
+
+def settle_failed_attempt(
+    message: QueueMessage,
+    service: JobService,
+    queue: JobQueueProtocol,
+    max_attempts: int,
+    error: str,
+    sleep: Callable[[float], None],
+) -> None:
+    # Reload the job: the attempt may have failed at any point, so its state
+    # in the store is the only reliable record of how far it got.
+    job = service.get_job(message.job_id)
+    if message.attempt + 1 < max_attempts:
+        service.reset_to_queued(job.id)
+        sleep(retry_delay_seconds(message.attempt))
+        queue.enqueue(job.id, message.attempt + 1)
+    elif job.status is not JobStatus.FAILED:
+        service.fail_job(job.id, error)
+    queue.acknowledge(message.message_id)
 
 
 def run_worker() -> None:

@@ -33,17 +33,27 @@ class JobService:
         self._store.update_job(job)
         return job
 
-    def fail_queued_job(self, job_id: UUID, error: str) -> Job:
+    def fail_job(self, job_id: UUID, error: str) -> Job:
         job = self.get_job(job_id)
         job.error = error
         job.transition_to(JobStatus.FAILED)
         self._store.update_job(job)
         return job
 
-    def retry_job(self, job_id: UUID) -> Job:
+    def reset_to_queued(self, job_id: UUID) -> Job:
+        """Return an unfinished job to QUEUED so another attempt can start.
+
+        A job can be found in any non-terminal state here: QUEUED if an
+        attempt failed before processing began, PROCESSING or FAILED after a
+        failed or crashed attempt, or RETRYING if a worker crashed halfway
+        through a previous reset. QUEUED is left unchanged.
+        """
         job = self.get_job(job_id)
-        job.transition_to(JobStatus.RETRYING)
-        self._store.update_job(job)
+        if job.status is JobStatus.QUEUED:
+            return job
+        if job.status in {JobStatus.PROCESSING, JobStatus.FAILED}:
+            job.transition_to(JobStatus.RETRYING)
+            self._store.update_job(job)
         job.transition_to(JobStatus.QUEUED)
         self._store.update_job(job)
         return job
