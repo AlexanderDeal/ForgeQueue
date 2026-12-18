@@ -45,6 +45,31 @@ class Job:
         self.updated_at = datetime.now(timezone.utc)
 
 
+class AttemptOutcome(Enum):
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    # The worker stopped before recording an outcome, usually a crash.
+    ABANDONED = "ABANDONED"
+
+
+@dataclass
+class JobAttempt:
+    """One processing attempt for a job.
+
+    attempt_number counts every attempt over the job's lifetime, starting at
+    1. An outcome of None means the attempt has not finished, or its worker
+    died before it could record one.
+    """
+
+    job_id: UUID
+    attempt_number: int
+    worker: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    outcome: AttemptOutcome | None = None
+    error: str | None = None
+
+
 class InvalidJobTransitionError(Exception):
     def __init__(self, current_status: JobStatus, requested_status: JobStatus) -> None:
         self.current_status = current_status

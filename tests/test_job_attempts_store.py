@@ -1,0 +1,140 @@
+"""Contract tests run against every JobStoreProtocol implementation.
+
+Running the same assertions against the in-memory double and the database
+store keeps the double honest: worker tests that rely on it are only
+meaningful if it behaves like the real store.
+"""
+
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine
+
+from app.database_job_store import DatabaseJobStore
+from app.database_models import Base
+from app.job_store import ABANDONED_ATTEMPT_ERROR, JobStore, JobStoreProtocol
+from app.models import AttemptOutcome, Job
+
+T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    # SQLite drops timezone information; every stored value is UTC.
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=timezone.utc)
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def store(request: pytest.FixtureRequest) -> Iterator[JobStoreProtocol]:
+    if request.param == "memory":
+        yield JobStore()
+        return
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    yield DatabaseJobStore(engine)
+    engine.dispose()
+
+
+def saved_job(store: JobStoreProtocol) -> Job:
+    job = Job(input_path=Path("storage/uploads/input.png"))
+    store.add_job(job)
+    return job
+
+
+def test_first_attempt_is_numbered_one_and_open(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+
+    attempt = store.start_attempt(job.id, "worker-a", T0)
+
+    assert attempt.job_id == job.id
+    assert attempt.attempt_number == 1
+    assert attempt.worker == "worker-a"
+    assert as_utc(attempt.started_at) == T0
+    assert attempt.outcome is None
+    assert attempt.finished_at is None
+
+
+def test_start_attempt_for_unknown_job_raises_key_error(store: JobStoreProtocol) -> None:
+    with pytest.raises(KeyError):
+        store.start_attempt(uuid4(), "worker-a", T0)
+
+
+def test_finish_attempt_records_outcome_and_error(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+
+    store.finish_attempt(
+        job.id, 1, AttemptOutcome.FAILED, T0 + timedelta(seconds=2), "decoder error"
+    )
+
+    [attempt] = store.list_attempts(job.id)
+    assert attempt.outcome is AttemptOutcome.FAILED
+    assert attempt.error == "decoder error"
+    assert as_utc(attempt.finished_at) == T0 + timedelta(seconds=2)
+
+
+def test_new_attempt_abandons_open_attempt(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+    restarted_at = T0 + timedelta(minutes=1)
+
+    second = store.start_attempt(job.id, "worker-b", restarted_at)
+
+    first, listed_second = store.list_attempts(job.id)
+    assert first.outcome is AttemptOutcome.ABANDONED
+    assert first.error == ABANDONED_ATTEMPT_ERROR
+    assert as_utc(first.finished_at) == restarted_at
+    assert second.attempt_number == 2
+    assert listed_second.worker == "worker-b"
+    assert listed_second.outcome is None
+
+
+def test_new_attempt_leaves_finished_attempts_unchanged(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+    store.finish_attempt(job.id, 1, AttemptOutcome.FAILED, T0, "first error")
+
+    store.start_attempt(job.id, "worker-a", T0 + timedelta(seconds=5))
+
+    first, second = store.list_attempts(job.id)
+    assert first.outcome is AttemptOutcome.FAILED
+    assert first.error == "first error"
+    assert second.attempt_number == 2
+
+
+def test_attempts_are_listed_in_order_and_isolated_per_job(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    other = saved_job(store)
+    for offset in range(3):
+        store.start_attempt(job.id, "worker-a", T0 + timedelta(seconds=offset))
+    store.start_attempt(other.id, "worker-a", T0)
+
+    assert [a.attempt_number for a in store.list_attempts(job.id)] == [1, 2, 3]
+    assert [a.attempt_number for a in store.list_attempts(other.id)] == [1]
+
+
+def test_job_without_attempts_has_empty_history(store: JobStoreProtocol) -> None:
+    assert store.list_attempts(saved_job(store).id) == []
+
+
+def test_finish_unknown_attempt_raises_key_error(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+
+    with pytest.raises(KeyError):
+        store.finish_attempt(job.id, 1, AttemptOutcome.SUCCEEDED, T0)
+
+
+def test_returned_attempts_do_not_alias_stored_state(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    attempt = store.start_attempt(job.id, "worker-a", T0)
+
+    attempt.outcome = AttemptOutcome.SUCCEEDED
+    store.list_attempts(job.id)[0].worker = "mutated"
+
+    [stored] = store.list_attempts(job.id)
+    assert stored.outcome is None
+    assert stored.worker == "worker-a"

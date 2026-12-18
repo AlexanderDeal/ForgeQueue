@@ -6,7 +6,7 @@ from PIL import Image
 
 from app.job_service import JobNotFoundError, JobService
 from app.job_store import JobStore
-from app.models import InvalidJobTransitionError, JobStatus
+from app.models import AttemptOutcome, InvalidJobTransitionError, JobStatus
 
 
 class TestJobService:
@@ -117,3 +117,18 @@ def test_fail_job_records_error(tmp_path: Path) -> None:
 
     assert failed.status is JobStatus.FAILED
     assert failed.error == "disk full"
+
+
+def test_attempts_are_recorded_through_service(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.create_job(tmp_path / "input.png")
+
+    attempt = service.start_attempt(job.id, "worker-a")
+    service.finish_attempt(attempt, AttemptOutcome.SUCCEEDED)
+
+    [recorded] = service.get_attempts(job.id)
+    assert recorded.attempt_number == 1
+    assert recorded.worker == "worker-a"
+    assert recorded.outcome is AttemptOutcome.SUCCEEDED
+    assert recorded.finished_at is not None
+    assert recorded.finished_at >= recorded.started_at

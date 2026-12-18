@@ -1,9 +1,10 @@
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
 from app.image_processor import create_thumbnail
 from app.job_store import JobStoreProtocol
-from app.models import Job, JobStatus
+from app.models import AttemptOutcome, Job, JobAttempt, JobStatus
 
 
 class JobNotFoundError(Exception):
@@ -57,6 +58,26 @@ class JobService:
         job.transition_to(JobStatus.QUEUED)
         self._store.update_job(job)
         return job
+
+    def start_attempt(self, job_id: UUID, worker: str) -> JobAttempt:
+        return self._store.start_attempt(job_id, worker, datetime.now(timezone.utc))
+
+    def finish_attempt(
+        self,
+        attempt: JobAttempt,
+        outcome: AttemptOutcome,
+        error: str | None = None,
+    ) -> None:
+        self._store.finish_attempt(
+            attempt.job_id,
+            attempt.attempt_number,
+            outcome,
+            datetime.now(timezone.utc),
+            error,
+        )
+
+    def get_attempts(self, job_id: UUID) -> list[JobAttempt]:
+        return self._store.list_attempts(job_id)
 
     def process_job(self, job_id: UUID, output_path: Path, max_size: tuple[int, int]) -> Job:
         job = self.get_job(job_id)

@@ -23,6 +23,40 @@ The `jobs` table contains one row for each image-processing job.
 The schema is managed by Alembic. Its status check constraint currently permits
 `PENDING`, `QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`, and `RETRYING`.
 
+## Job attempts table
+
+The `job_attempts` table records every processing attempt, so a job's full
+failure history survives retries instead of only its latest error.
+
+| Column | PostgreSQL type | Nullable | Purpose |
+| --- | --- | --- | --- |
+| `job_id` | `UUID` | No | Job being processed; cascades on job deletion |
+| `attempt_number` | `INTEGER` | No | Lifetime attempt count for the job, from 1 |
+| `worker` | `VARCHAR(255)` | No | Consumer name of the worker that ran it |
+| `started_at` | `TIMESTAMPTZ` | No | When the attempt began |
+| `finished_at` | `TIMESTAMPTZ` | Yes | When an outcome was recorded |
+| `outcome` | `VARCHAR(20)` | Yes | `SUCCEEDED`, `FAILED`, `ABANDONED`, or NULL while open |
+| `error` | `TEXT` | Yes | Failure message for this attempt |
+
+The primary key is `(job_id, attempt_number)`. It makes duplicate attempt
+numbers for one job impossible, and because `job_id` is its leading column it
+also serves the only query on this table: all attempts for one job in order.
+A separate index would be redundant.
+
+A row is written when an attempt starts, not when it ends. If a worker dies
+mid-attempt, the row stays open. The next attempt for that job closes it as
+`ABANDONED`, so crashes are visible in the history and can be counted.
+Starting an attempt locks the job row with `SELECT ... FOR UPDATE`, which
+serializes concurrent starts for the same job.
+
+`attempt_number` is not the queue message's `attempt` field. The message field
+counts retries within the current retry budget; `attempt_number` keeps
+increasing for the lifetime of the job.
+
+The attempt row and the job status are written in separate transactions, so
+a crash between them can briefly leave the two out of step. Closing that gap
+would require a unit of work spanning both writes.
+
 ## Design decisions
 
 ### PostgreSQL owns state

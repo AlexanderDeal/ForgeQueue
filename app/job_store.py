@@ -1,7 +1,11 @@
+from dataclasses import replace
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from app.models import Job
+from app.models import AttemptOutcome, Job, JobAttempt
+
+ABANDONED_ATTEMPT_ERROR = "Worker stopped before recording an outcome"
 
 
 class JobStoreProtocol(Protocol):
@@ -14,10 +18,35 @@ class JobStoreProtocol(Protocol):
     def update_job(self, job: Job) -> None:
         ...
 
+    def start_attempt(self, job_id: UUID, worker: str, started_at: datetime) -> JobAttempt:
+        """Record a new attempt numbered after the job's previous ones.
+
+        Any attempt for the job that is still open is first closed as
+        ABANDONED, since only one attempt should be running at a time.
+        Raises KeyError if the job does not exist.
+        """
+        ...
+
+    def finish_attempt(
+        self,
+        job_id: UUID,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> None:
+        """Record an attempt's outcome. Raises KeyError if it does not exist."""
+        ...
+
+    def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
+        """Return the job's attempts ordered by attempt number."""
+        ...
+
 
 class JobStore:
     def __init__(self) -> None:
         self._jobs: dict[UUID, Job] = {}
+        self._attempts: dict[UUID, list[JobAttempt]] = {}
 
     def add_job(self, job: Job) -> None:
         self._jobs[job.id] = job
@@ -30,3 +59,44 @@ class JobStore:
             self._jobs[job.id] = job
         else:
             raise KeyError(job.id)
+
+    def start_attempt(self, job_id: UUID, worker: str, started_at: datetime) -> JobAttempt:
+        if job_id not in self._jobs:
+            raise KeyError(job_id)
+        attempts = self._attempts.setdefault(job_id, [])
+        for index, attempt in enumerate(attempts):
+            if attempt.outcome is None:
+                attempts[index] = replace(
+                    attempt,
+                    outcome=AttemptOutcome.ABANDONED,
+                    finished_at=started_at,
+                    error=ABANDONED_ATTEMPT_ERROR,
+                )
+        attempt = JobAttempt(
+            job_id=job_id,
+            attempt_number=len(attempts) + 1,
+            worker=worker,
+            started_at=started_at,
+        )
+        attempts.append(attempt)
+        return replace(attempt)
+
+    def finish_attempt(
+        self,
+        job_id: UUID,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> None:
+        attempts = self._attempts.get(job_id, [])
+        for index, attempt in enumerate(attempts):
+            if attempt.attempt_number == attempt_number:
+                attempts[index] = replace(
+                    attempt, outcome=outcome, finished_at=finished_at, error=error
+                )
+                return
+        raise KeyError((job_id, attempt_number))
+
+    def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
+        return [replace(attempt) for attempt in self._attempts.get(job_id, [])]

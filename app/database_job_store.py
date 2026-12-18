@@ -1,11 +1,13 @@
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from app.database_models import JobRecord
-from app.models import Job, JobStatus
+from app.database_models import JobAttemptRecord, JobRecord
+from app.job_store import ABANDONED_ATTEMPT_ERROR
+from app.models import AttemptOutcome, Job, JobAttempt, JobStatus
 
 
 def job_to_record(job: Job) -> JobRecord:
@@ -29,6 +31,18 @@ def record_to_job(record: JobRecord) -> Job:
         error=record.error,
         created_at=record.created_at,
         updated_at=record.updated_at,
+    )
+
+
+def record_to_attempt(record: JobAttemptRecord) -> JobAttempt:
+    return JobAttempt(
+        job_id=record.job_id,
+        attempt_number=record.attempt_number,
+        worker=record.worker,
+        started_at=record.started_at,
+        finished_at=record.finished_at,
+        outcome=AttemptOutcome(record.outcome) if record.outcome is not None else None,
+        error=record.error,
     )
 
 
@@ -65,3 +79,67 @@ class DatabaseJobStore:
                 existing.error = record.error
                 existing.created_at = record.created_at
                 existing.updated_at = record.updated_at
+
+    def start_attempt(self, job_id: UUID, worker: str, started_at: datetime) -> JobAttempt:
+        with Session(self._engine) as session:
+            with session.begin():
+                # Lock the job row so concurrent starts for the same job are
+                # serialized and cannot both choose the same attempt number.
+                # SQLite has no row locks and ignores FOR UPDATE.
+                job = session.scalar(
+                    select(JobRecord).where(JobRecord.id == job_id).with_for_update()
+                )
+                if job is None:
+                    raise KeyError(job_id)
+
+                open_attempts = session.scalars(
+                    select(JobAttemptRecord).where(
+                        JobAttemptRecord.job_id == job_id,
+                        JobAttemptRecord.outcome.is_(None),
+                    )
+                ).all()
+                for open_attempt in open_attempts:
+                    open_attempt.outcome = AttemptOutcome.ABANDONED.value
+                    open_attempt.finished_at = started_at
+                    open_attempt.error = ABANDONED_ATTEMPT_ERROR
+
+                last_number = session.scalar(
+                    select(func.max(JobAttemptRecord.attempt_number)).where(
+                        JobAttemptRecord.job_id == job_id
+                    )
+                )
+                record = JobAttemptRecord(
+                    job_id=job_id,
+                    attempt_number=(last_number or 0) + 1,
+                    worker=worker,
+                    started_at=started_at,
+                )
+                session.add(record)
+                session.flush()
+                return record_to_attempt(record)
+
+    def finish_attempt(
+        self,
+        job_id: UUID,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> None:
+        with Session(self._engine) as session:
+            with session.begin():
+                record = session.get(JobAttemptRecord, (job_id, attempt_number))
+                if record is None:
+                    raise KeyError((job_id, attempt_number))
+                record.outcome = outcome.value
+                record.finished_at = finished_at
+                record.error = error
+
+    def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
+        with Session(self._engine) as session:
+            records = session.scalars(
+                select(JobAttemptRecord)
+                .where(JobAttemptRecord.job_id == job_id)
+                .order_by(JobAttemptRecord.attempt_number)
+            )
+            return [record_to_attempt(record) for record in records]
