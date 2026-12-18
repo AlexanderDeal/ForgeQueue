@@ -95,9 +95,12 @@ class RedisJobQueue:
 class InMemoryJobQueue:
     def __init__(self) -> None:
         self.messages: list[QueueMessage] = []
+        self.acknowledged: list[str] = []
+        self._next_id = 1
 
     def enqueue(self, job_id: UUID, attempt: int = 0) -> str:
-        message_id = str(len(self.messages) + 1)
+        message_id = str(self._next_id)
+        self._next_id += 1
         self.messages.append(QueueMessage(message_id, job_id, attempt))
         return message_id
 
@@ -106,7 +109,7 @@ class InMemoryJobQueue:
         return self.messages.pop(0) if self.messages else None
 
     def acknowledge(self, message_id: str) -> None:
-        del message_id
+        self.acknowledged.append(message_id)
 
     def recover_stale(
         self, consumer: str, min_idle_ms: int = 60_000

@@ -16,5 +16,17 @@ def test_in_memory_queue_preserves_job_and_attempt() -> None:
     assert message.attempt == 2
 
 
+def test_in_memory_queue_records_acknowledgements_and_unique_ids() -> None:
+    queue = InMemoryJobQueue()
+    first = queue.enqueue(uuid4())
+    queue.dequeue("worker-1")
+    second = queue.enqueue(uuid4())
+
+    queue.acknowledge(first)
+
+    assert first != second
+    assert queue.acknowledged == [first]
+
+
 def test_in_memory_queue_returns_none_when_empty() -> None:
     assert InMemoryJobQueue().dequeue("worker-1", timeout_ms=0) is None
