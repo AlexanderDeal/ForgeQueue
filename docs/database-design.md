@@ -90,7 +90,7 @@ Timezone conversion belongs in the presentation layer.
 
 UUIDs can be generated independently without coordinating a database sequence,
 which suits multiple API processes. They also avoid exposing an easily
-enumerable sequence. A UUID is only an identifier—not an authorization check.
+enumerable sequence. A UUID is only an identifier, not an authorization check.
 
 ### Domain mapping
 

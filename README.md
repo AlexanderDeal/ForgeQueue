@@ -19,13 +19,17 @@ services, automated tests, and repeatable performance measurement.
 - PostgreSQL as the durable source of truth for job state
 - Redis Streams consumer groups for distributing work across worker processes
 - Retryable processing with bounded exponential backoff and stale-job recovery
+- A dead-letter stream for jobs that exhaust retries, crash workers, or can
+  never succeed, with an operator CLI to inspect, replay, and discard them
+- Per-attempt job history in PostgreSQL, including attempts lost to crashes
 - Idempotent job processing and explicit lifecycle transitions
 - Pillow thumbnail generation with aspect-ratio preservation
 - Alembic database migrations
 - A multi-service Docker Compose development environment
-- Pytest coverage and GitHub Actions CI
-- An S3 storage adapter and documented AWS deployment path, without provisioning
-  paid infrastructure
+- Unit tests, plus integration tests against real PostgreSQL and Redis, run in
+  GitHub Actions CI
+- An S3 storage adapter (not yet wired into the worker) and a documented AWS
+  deployment path, without provisioning paid infrastructure
 - An end-to-end concurrency benchmark
 
 ## Architecture
@@ -41,6 +45,9 @@ flowchart LR
     W2 -->|Read and write media| Files
     W1 -->|Update status| DB
     W2 -->|Update status| DB
+    W1 -->|Give up| DLQ[(Dead-letter stream)]
+    W2 -->|Give up| DLQ
+    Operator[Operator CLI] -->|Inspect and replay| DLQ
     Browser -->|Poll job status| API
     API -->|Completed thumbnail| Browser
 ```
@@ -51,19 +58,31 @@ Workers in one consumer group divide the available work, acknowledge messages
 only after handling them, and reclaim stale pending messages after crashes.
 
 Each upload creates one independent job and one result. Multiple workers let
-several uploads—from one user or many users—run concurrently.
+several uploads, from one user or many users, run concurrently.
 
 ## Job lifecycle
 
 ```text
 PENDING -> QUEUED -> PROCESSING -> COMPLETED
-                            |
-                            +-> FAILED -> RETRYING -> QUEUED
+             ^            |
+             |            +-> FAILED -> RETRYING -> QUEUED  (retry budget left)
+             |                  |
+             |                  +-> DEAD_LETTERED           (budget used up)
+             |                           |
+             +---------- replay ---------+
 ```
 
-Failures are retried up to a configurable limit. A permanently unsuccessful
-job remains `FAILED` with an error message. A completed job is not processed
-again if a duplicate queue delivery occurs.
+Every processing attempt is recorded in PostgreSQL before work begins. A
+failed attempt is retried with exponential backoff until
+`FORGEQUEUE_MAX_ATTEMPTS` (default 3) is reached. A worker that dies
+mid-attempt leaves its attempt open; the next delivery marks it `ABANDONED`
+and counts it against the same budget. When the budget is used up, the job
+becomes `DEAD_LETTERED` and its message moves to the dead-letter stream with
+the error and attempt history. Messages for missing jobs and unparseable
+messages go straight to the dead-letter stream, since retrying cannot help.
+
+A completed job is not processed again if a duplicate queue delivery occurs.
+See [the dead-letter queue design and runbook](docs/dead-letter-queue.md).
 
 ## Quick start
 
@@ -121,6 +140,21 @@ Example upload:
 curl.exe -F "uploaded_file=@C:\path\to\photo.jpg" http://127.0.0.1:8000/jobs
 ```
 
+### Dead-letter operations
+
+```powershell
+docker compose exec api python -m app.dlq list
+docker compose exec api python -m app.dlq show <id>
+docker compose exec api python -m app.dlq replay <id>
+docker compose exec -it api python -m app.dlq replay --all
+docker compose exec api python -m app.dlq discard <id>
+```
+
+Replay re-enqueues the job with a fresh retry budget. It is safe to run
+twice and safe to run concurrently. See
+[the runbook](docs/dead-letter-queue.md#runbook) for when to replay and when
+to discard.
+
 The dashboard stores friendly filenames in browser local storage. PostgreSQL
 stores UUID job identifiers and processing metadata; authentication and
 per-user ownership are intentionally outside the current project scope.
@@ -147,15 +181,34 @@ python -m app.worker
 
 ## Tests
 
-The unit and API tests use in-memory test doubles where appropriate, so they do
-not require PostgreSQL or Redis:
+Unit and API tests use in-memory test doubles and need no services:
 
 ```powershell
 python -m pytest
 ```
 
-GitHub Actions runs the test suite and builds the Docker image on every push and
-pull request.
+Integration tests run against real PostgreSQL and Redis. They cover the
+Alembic migrations, database constraints, row locking, consumer-group
+delivery and reclaim, and the atomic dead-letter and replay operations. They
+are skipped unless test servers are configured. To run them locally, start
+disposable containers and point the tests at them:
+
+```powershell
+docker run -d --rm --name forgequeue-test-pg -e POSTGRES_DB=forgequeue_test -e POSTGRES_USER=forgequeue_test -e POSTGRES_PASSWORD=forgequeue_test -p 55432:5432 postgres:18-alpine
+docker run -d --rm --name forgequeue-test-redis -p 56379:6379 redis:8-alpine
+$env:FORGEQUEUE_TEST_DATABASE_URL = "postgresql+psycopg://forgequeue_test:forgequeue_test@localhost:55432/forgequeue_test"
+$env:FORGEQUEUE_TEST_REDIS_URL = "redis://localhost:56379/0"
+python -m pytest
+```
+
+The PostgreSQL fixture drops and recreates the schema, so it refuses any
+database whose name does not contain `test`. Redis tests use uniquely named
+streams and delete only those.
+
+GitHub Actions runs every test against PostgreSQL and Redis service
+containers and builds the Docker image on every push and pull request. CI
+sets `FORGEQUEUE_REQUIRE_INTEGRATION=1`, so a missing service fails the
+build instead of silently skipping the integration tests.
 
 ## Performance
 
@@ -184,10 +237,12 @@ python scripts/benchmark.py sample.jpg --workers 2 --requests 100 --concurrency 
 
 ```text
 app/                    API, domain model, queue, worker, and storage code
+app/dlq.py              Dead-letter inspection and replay CLI
 app/static/             Browser dashboard
 migrations/             Alembic database migrations
 scripts/benchmark.py    Concurrent end-to-end benchmark
 tests/                  Unit and API tests
+tests/integration/      PostgreSQL and Redis integration tests
 docs/                   Design and benchmark documentation
 compose.yaml            Local multi-service environment
 Dockerfile              Shared API and worker image
@@ -197,8 +252,12 @@ Dockerfile              Shared API and worker image
 
 - PostgreSQL and Redis cannot share one atomic transaction. A transactional
   outbox would close the gap between committing a job and publishing it.
-- Repeatedly failing jobs eventually remain `FAILED`; a dead-letter stream and
-  operator tooling would improve production operations.
+- A message idle for 60 seconds can be reclaimed from a worker that is still
+  running, which then counts as a crash. Leases with heartbeats would fix this.
+- Retry backoff is a `sleep` in the worker, so a worker waiting to retry
+  cannot process other jobs. A delayed-retry scheduler would remove this.
+- The main job stream is never trimmed, so acknowledged messages accumulate
+  in Redis memory.
 - Local Docker uses a shared media volume. Multi-host deployment should use the
   existing S3 adapter or another object store.
 - The application does not yet implement accounts, authorization, rate limits,
