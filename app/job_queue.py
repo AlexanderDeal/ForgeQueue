@@ -72,6 +72,14 @@ class RedisJobQueue:
             if "BUSYGROUP" not in str(exc):
                 raise
 
+    @property
+    def stream(self) -> str:
+        return self._stream
+
+    @property
+    def group(self) -> str:
+        return self._group
+
     def enqueue(self, job_id: UUID, attempt: int = 0) -> str:
         return str(
             self._client.xadd(

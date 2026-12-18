@@ -1,16 +1,21 @@
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from redis import Redis
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
+
+from app.job_queue import RedisJobQueue
 
 ROOT = Path(__file__).resolve().parents[1]
 
 TEST_DATABASE_URL_ENV = "FORGEQUEUE_TEST_DATABASE_URL"
+TEST_REDIS_URL_ENV = "FORGEQUEUE_TEST_REDIS_URL"
 # CI sets this so a misconfigured service fails the build instead of
 # silently skipping every integration test.
 REQUIRE_INTEGRATION_ENV = "FORGEQUEUE_REQUIRE_INTEGRATION"
@@ -71,3 +76,33 @@ def clean_postgres(postgres_engine: Engine) -> Iterator[Engine]:
     yield postgres_engine
     with postgres_engine.begin() as connection:
         connection.execute(text("TRUNCATE jobs CASCADE"))
+
+
+@pytest.fixture(scope="session")
+def redis_client() -> Iterator[Redis]:
+    raw_url = os.getenv(TEST_REDIS_URL_ENV)
+    if not raw_url:
+        skip_or_fail(f"{TEST_REDIS_URL_ENV} is not set")
+    client = Redis.from_url(raw_url, decode_responses=True)
+    client.ping()
+    yield client
+    client.close()
+
+
+@pytest.fixture
+def redis_queue(redis_client: Redis) -> Iterator[RedisJobQueue]:
+    """A queue on streams unique to this test, deleted afterward.
+
+    Unique key names isolate tests without FLUSHDB, so pointing the suite at
+    the wrong Redis cannot wipe unrelated data.
+    """
+    prefix = f"forgequeue-test:{uuid4().hex}"
+    queue = RedisJobQueue(
+        redis_client,
+        stream=f"{prefix}:jobs",
+        group="test-workers",
+    )
+    yield queue
+    keys = list(redis_client.scan_iter(match=f"{prefix}:*"))
+    if keys:
+        redis_client.delete(*keys)
