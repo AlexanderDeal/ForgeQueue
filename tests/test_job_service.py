@@ -1,11 +1,12 @@
 from pathlib import Path
 from uuid import uuid4
+
 import pytest
 from PIL import Image
 
-from app.job_service import JobService, JobNotFoundError
-from app.models import JobStatus, InvalidJobTransitionError
+from app.job_service import JobNotFoundError, JobService
 from app.job_store import JobStore
+from app.models import InvalidJobTransitionError, JobStatus
 
 
 class TestJobService:

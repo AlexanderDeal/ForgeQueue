@@ -7,14 +7,14 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.job_service import JobService
 from app.job_queue import InMemoryJobQueue
+from app.job_service import JobService
 from app.job_store import JobStore
 from app.main import (
     MAX_UPLOAD_BYTES,
     app,
-    get_job_service,
     get_job_queue,
+    get_job_service,
     get_result_dir,
     get_upload_dir,
 )

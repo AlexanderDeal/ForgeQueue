@@ -1,6 +1,6 @@
+from datetime import timezone
 from pathlib import Path
 from uuid import UUID
-from datetime import timezone
 
 import pytest
 
