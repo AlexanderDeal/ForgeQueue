@@ -7,10 +7,11 @@ from PIL import Image
 from app.job_queue import InMemoryJobQueue, MalformedMessageError, QueueMessage
 from app.job_service import JobService
 from app.job_store import JobStore
-from app.models import Job, JobStatus
+from app.models import AttemptOutcome, Job, JobStatus
 from app.worker import PollOutcome, handle_message, poll_once, retry_delay_seconds
 
 MAX_ATTEMPTS = 3
+WORKER_NAME = "worker-test"
 
 
 class RecordingSleep:
@@ -60,8 +61,70 @@ def handle(
         queue,
         max_attempts=MAX_ATTEMPTS,
         result_dir=tmp_path / "results",
+        worker_name=WORKER_NAME,
         sleep=sleep,
     )
+
+
+def attempt_summary(service: JobService, job_id: UUID) -> list[tuple]:
+    return [
+        (a.attempt_number, a.worker, a.outcome, a.error is not None)
+        for a in service.get_attempts(job_id)
+    ]
+
+
+def test_successful_attempt_is_recorded(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    assert attempt_summary(service, job.id) == [
+        (1, WORKER_NAME, AttemptOutcome.SUCCEEDED, False)
+    ]
+
+
+def test_every_failed_attempt_is_recorded_with_its_error(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, tmp_path / "missing.png")
+    queue.enqueue(job.id)
+
+    while (message := queue.dequeue("worker-1")) is not None:
+        handle(message, service, queue, tmp_path, sleep)
+
+    assert attempt_summary(service, job.id) == [
+        (number, WORKER_NAME, AttemptOutcome.FAILED, True)
+        for number in range(1, MAX_ATTEMPTS + 1)
+    ]
+
+
+def test_crashed_attempt_is_marked_abandoned_when_job_is_reclaimed(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    # Simulate a worker that started an attempt and died mid-processing.
+    service.start_attempt(job.id, "crashed-worker")
+    job.transition_to(JobStatus.PROCESSING)
+
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    assert attempt_summary(service, job.id) == [
+        (1, "crashed-worker", AttemptOutcome.ABANDONED, True),
+        (2, WORKER_NAME, AttemptOutcome.SUCCEEDED, False),
+    ]
+
+
+def test_duplicate_delivery_of_completed_job_records_no_attempt(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    handle(QueueMessage("m-2", job.id), service, queue, tmp_path, sleep)
+
+    assert len(service.get_attempts(job.id)) == 1
 
 
 def test_successful_job_is_completed_and_acknowledged(

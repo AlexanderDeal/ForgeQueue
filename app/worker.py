@@ -16,7 +16,7 @@ from app.job_queue import (
     RedisJobQueue,
 )
 from app.job_service import JobNotFoundError, JobService
-from app.models import JobStatus
+from app.models import AttemptOutcome, JobStatus
 from app.redis_client import create_redis_client
 
 
@@ -46,6 +46,7 @@ def handle_message(
     queue: JobQueueProtocol,
     max_attempts: int,
     result_dir: Path,
+    worker_name: str,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Process one delivered message and settle it on the queue.
@@ -54,6 +55,10 @@ def handle_message(
     left unacknowledged only if this function raises, which happens when the
     job store itself cannot be read or written. The message then stays in the
     consumer group's pending list and is reclaimed later.
+
+    Each processing attempt is recorded in the job's attempt history before
+    work begins, so an attempt interrupted by a crash stays open and is
+    marked ABANDONED when the next attempt starts.
     """
     try:
         job = service.get_job(message.job_id)
@@ -73,22 +78,31 @@ def handle_message(
         logger.info("duplicate_job_ignored job_id=%s", job.id)
         return
 
+    # Failures in these two calls come from the job store, so they propagate
+    # and leave the message pending rather than consuming a retry.
+    job = service.reset_to_queued(job.id)
+    attempt = service.start_attempt(job.id, worker_name)
+
     try:
-        job = service.reset_to_queued(job.id)
         output_path = output_path_for(job.input_path, job.id, result_dir)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         service.process_job(job.id, output_path, THUMBNAIL_SIZE)
     except Exception as exc:
         logger.exception(
-            "job_failed job_id=%s attempt=%s",
+            "job_failed job_id=%s attempt=%s attempt_number=%s",
             message.job_id,
             message.attempt + 1,
+            attempt.attempt_number,
         )
+        service.finish_attempt(attempt, AttemptOutcome.FAILED, str(exc))
         settle_failed_attempt(message, service, queue, max_attempts, str(exc), sleep)
         return
 
+    service.finish_attempt(attempt, AttemptOutcome.SUCCEEDED)
     queue.acknowledge(message.message_id)
-    logger.info("job_completed job_id=%s", job.id)
+    logger.info(
+        "job_completed job_id=%s attempt_number=%s", job.id, attempt.attempt_number
+    )
 
 
 def settle_failed_attempt(
@@ -170,7 +184,7 @@ def run_worker() -> None:
     stopping = False
 
     def handle(message: QueueMessage) -> None:
-        handle_message(message, service, queue, max_attempts, result_dir)
+        handle_message(message, service, queue, max_attempts, result_dir, consumer)
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal stopping
