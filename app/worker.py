@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.database import create_database_engine
 from app.database_job_store import DatabaseJobStore
+from app.dead_letter import DeadLetter, DeadLetterReason
 from app.job_queue import (
     JobQueueProtocol,
     MalformedMessageError,
@@ -16,7 +17,8 @@ from app.job_queue import (
     RedisJobQueue,
 )
 from app.job_service import JobNotFoundError, JobService
-from app.models import AttemptOutcome, JobStatus
+from app.job_store import ABANDONED_ATTEMPT_ERROR
+from app.models import AttemptOutcome, JobAttempt, JobStatus
 from app.redis_client import create_redis_client
 
 
@@ -51,26 +53,30 @@ def handle_message(
 ) -> None:
     """Process one delivered message and settle it on the queue.
 
-    Every path that returns normally acknowledges the message. A message is
-    left unacknowledged only if this function raises, which happens when the
-    job store itself cannot be read or written. The message then stays in the
-    consumer group's pending list and is reclaimed later.
+    Every path that returns normally settles the message: it is acknowledged,
+    re-enqueued for a retry, or moved to the dead-letter stream. A message is
+    left pending only if this function raises, which happens when PostgreSQL
+    or Redis cannot be reached. It is then reclaimed later.
 
-    Each processing attempt is recorded in the job's attempt history before
-    work begins, so an attempt interrupted by a crash stays open and is
-    marked ABANDONED when the next attempt starts.
+    Each processing attempt is recorded before work begins. An attempt still
+    open when its job is delivered again means the previous worker died, and
+    that crash uses up one attempt of the retry budget like a failure does.
     """
     try:
         job = service.get_job(message.job_id)
-    except JobNotFoundError:
+    except JobNotFoundError as exc:
         # Retrying cannot create the missing row, so this message can never
-        # succeed. Acknowledge it rather than letting it crash workers.
+        # succeed.
         logger.error(
-            "job_not_found_message_discarded job_id=%s message_id=%s",
-            message.job_id,
-            message.message_id,
+            "job_not_found job_id=%s message_id=%s", message.job_id, message.message_id
         )
-        queue.acknowledge(message.message_id)
+        dead_letter(
+            queue,
+            message,
+            DeadLetterReason.JOB_NOT_FOUND,
+            error=str(exc),
+            attempts=(),
+        )
         return
 
     if job.status is JobStatus.COMPLETED:
@@ -79,10 +85,31 @@ def handle_message(
         return
 
     if job.status is JobStatus.DEAD_LETTERED:
-        # A stale delivery, such as a reclaimed duplicate. Only an explicit
-        # replay may bring a dead-lettered job back.
-        queue.acknowledge(message.message_id)
-        logger.warning("dead_lettered_job_ignored job_id=%s", job.id)
+        # PostgreSQL was updated but the Redis move never happened, usually
+        # because the worker died in between. Finish the move. The last
+        # attempt is the one that exhausted the budget, so it gives the reason.
+        attempts = tuple(service.get_attempts(job.id))
+        logger.warning("completing_dead_letter job_id=%s", job.id)
+        dead_letter(
+            queue, message, reason_for_final_attempt(attempts), job.error, attempts
+        )
+        return
+
+    if service.abandon_open_attempts(job.id):
+        logger.warning(
+            "crashed_attempt_detected job_id=%s attempt=%s",
+            job.id,
+            message.attempt + 1,
+        )
+        settle_failed_attempt(
+            message,
+            service,
+            queue,
+            max_attempts,
+            ABANDONED_ATTEMPT_ERROR,
+            DeadLetterReason.REPEATED_CRASHES,
+            sleep,
+        )
         return
 
     # Failures in these two calls come from the job store, so they propagate
@@ -102,7 +129,15 @@ def handle_message(
             attempt.attempt_number,
         )
         service.finish_attempt(attempt, AttemptOutcome.FAILED, str(exc))
-        settle_failed_attempt(message, service, queue, max_attempts, str(exc), sleep)
+        settle_failed_attempt(
+            message,
+            service,
+            queue,
+            max_attempts,
+            str(exc),
+            DeadLetterReason.MAX_ATTEMPTS_EXCEEDED,
+            sleep,
+        )
         return
 
     service.finish_attempt(attempt, AttemptOutcome.SUCCEEDED)
@@ -118,6 +153,7 @@ def settle_failed_attempt(
     queue: JobQueueProtocol,
     max_attempts: int,
     error: str,
+    reason: DeadLetterReason,
     sleep: Callable[[float], None],
 ) -> None:
     # Reload the job: the attempt may have failed at any point, so its state
@@ -127,9 +163,48 @@ def settle_failed_attempt(
         service.reset_to_queued(job.id)
         sleep(retry_delay_seconds(message.attempt))
         queue.enqueue(job.id, message.attempt + 1)
-    elif job.status is not JobStatus.FAILED:
-        service.fail_job(job.id, error)
-    queue.acknowledge(message.message_id)
+        queue.acknowledge(message.message_id)
+        return
+
+    # Retries are exhausted. PostgreSQL is updated before Redis: if the worker
+    # dies between the two, the message stays pending and the DEAD_LETTERED
+    # branch of handle_message finishes the move when it is reclaimed. The
+    # opposite order could leave a job FAILED with no message left to retry it.
+    if job.status is not JobStatus.FAILED:
+        job = service.fail_job(job.id, error)
+    job = service.dead_letter_job(job.id)
+    logger.error(
+        "job_dead_lettered job_id=%s reason=%s attempts=%s",
+        job.id,
+        reason.value,
+        message.attempt + 1,
+    )
+    dead_letter(queue, message, reason, job.error, tuple(service.get_attempts(job.id)))
+
+
+def reason_for_final_attempt(attempts: tuple[JobAttempt, ...]) -> DeadLetterReason:
+    if attempts and attempts[-1].outcome is AttemptOutcome.ABANDONED:
+        return DeadLetterReason.REPEATED_CRASHES
+    return DeadLetterReason.MAX_ATTEMPTS_EXCEEDED
+
+
+def dead_letter(
+    queue: JobQueueProtocol,
+    message: QueueMessage,
+    reason: DeadLetterReason,
+    error: str | None,
+    attempts: tuple[JobAttempt, ...],
+) -> None:
+    queue.dead_letter(
+        DeadLetter(
+            original_message_id=message.message_id,
+            reason=reason,
+            job_id=message.job_id,
+            error=error,
+            original_fields={"job_id": str(message.job_id), "attempt": str(message.attempt)},
+            attempts=attempts,
+        )
+    )
 
 
 class PollOutcome(Enum):
@@ -145,7 +220,7 @@ def poll_once(
 ) -> PollOutcome:
     """Fetch and handle at most one message.
 
-    A malformed message is acknowledged so it cannot be redelivered forever.
+    A malformed message is dead-lettered so it cannot be redelivered forever.
     An error from the handler is logged rather than raised, which leaves the
     message pending for a later reclaim; the HANDLER_FAILED outcome lets the
     caller back off instead of draining the stream while a dependency such as
@@ -158,11 +233,19 @@ def poll_once(
             message = queue.recover_stale(consumer)
     except MalformedMessageError as exc:
         logger.error(
-            "malformed_message_discarded message_id=%s fields=%r",
+            "malformed_message_dead_lettered message_id=%s fields=%r",
             exc.message_id,
             exc.fields,
         )
-        queue.acknowledge(exc.message_id)
+        queue.dead_letter(
+            DeadLetter(
+                original_message_id=exc.message_id,
+                reason=DeadLetterReason.MALFORMED_MESSAGE,
+                job_id=None,
+                error=str(exc.__cause__ or exc),
+                original_fields=exc.fields or {},
+            )
+        )
         return PollOutcome.HANDLED
 
     if message is None:

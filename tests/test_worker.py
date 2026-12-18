@@ -4,9 +4,10 @@ from uuid import UUID, uuid4
 import pytest
 from PIL import Image
 
+from app.dead_letter import DeadLetter, DeadLetterReason
 from app.job_queue import InMemoryJobQueue, MalformedMessageError, QueueMessage
 from app.job_service import JobService
-from app.job_store import JobStore
+from app.job_store import ABANDONED_ATTEMPT_ERROR, JobStore
 from app.models import AttemptOutcome, Job, JobStatus
 from app.worker import PollOutcome, handle_message, poll_once, retry_delay_seconds
 
@@ -100,20 +101,72 @@ def test_every_failed_attempt_is_recorded_with_its_error(
     ]
 
 
-def test_crashed_attempt_is_marked_abandoned_when_job_is_reclaimed(
-    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
-) -> None:
-    job = queued_job(service, valid_image(tmp_path))
-    # Simulate a worker that started an attempt and died mid-processing.
+def crashed_mid_attempt(service: JobService, job: Job) -> None:
+    # Simulate a worker that started an attempt and died before finishing it.
     service.start_attempt(job.id, "crashed-worker")
     job.transition_to(JobStatus.PROCESSING)
 
+
+def test_detected_crash_uses_a_retry_and_requeues_with_backoff(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    crashed_mid_attempt(service, job)
+
+    handle(QueueMessage("m-1", job.id, attempt=0), service, queue, tmp_path, sleep)
+
+    assert attempt_summary(service, job.id) == [
+        (1, "crashed-worker", AttemptOutcome.ABANDONED, True)
+    ]
+    assert service.get_job(job.id).status is JobStatus.QUEUED
+    assert [(m.job_id, m.attempt) for m in queue.messages] == [(job.id, 1)]
+    assert sleep.calls == [1]
+    assert queue.acknowledged == ["m-1"]
+
+
+def test_job_requeued_after_crash_is_processed_on_next_delivery(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    crashed_mid_attempt(service, job)
     handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
 
+    retry = queue.dequeue("worker-1")
+    assert retry is not None
+    handle(retry, service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.COMPLETED
     assert attempt_summary(service, job.id) == [
         (1, "crashed-worker", AttemptOutcome.ABANDONED, True),
         (2, WORKER_NAME, AttemptOutcome.SUCCEEDED, False),
     ]
+
+
+def test_crash_on_final_attempt_dead_letters_as_repeated_crashes(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    crashed_mid_attempt(service, job)
+
+    handle(
+        QueueMessage("m-1", job.id, attempt=MAX_ATTEMPTS - 1),
+        service,
+        queue,
+        tmp_path,
+        sleep,
+    )
+
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.DEAD_LETTERED
+    assert job.error == ABANDONED_ATTEMPT_ERROR
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.REPEATED_CRASHES
+    assert entry.job_id == job.id
+    assert entry.original_message_id == "m-1"
+    assert [a.outcome for a in entry.attempts] == [AttemptOutcome.ABANDONED]
+    assert queue.messages == []
+    assert queue.acknowledged == ["m-1"]
+    assert sleep.calls == []
 
 
 def test_duplicate_delivery_of_completed_job_records_no_attempt(
@@ -188,7 +241,7 @@ def test_failure_before_final_attempt_requeues_with_backoff(
     assert queue.acknowledged == ["m-1"]
 
 
-def test_failure_on_final_attempt_leaves_job_failed_and_acknowledged(
+def test_failure_on_final_attempt_dead_letters_job(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
     job = queued_job(service, tmp_path / "missing.png")
@@ -202,7 +255,18 @@ def test_failure_on_final_attempt_leaves_job_failed_and_acknowledged(
         sleep,
     )
 
-    assert service.get_job(job.id).status is JobStatus.FAILED
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.DEAD_LETTERED
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.MAX_ATTEMPTS_EXCEEDED
+    assert entry.job_id == job.id
+    assert entry.error
+    assert entry.error == job.error
+    assert entry.original_message_id == "m-1"
+    assert entry.original_fields == {"job_id": str(job.id), "attempt": str(final_attempt)}
+    assert [(a.attempt_number, a.outcome) for a in entry.attempts] == [
+        (1, AttemptOutcome.FAILED)
+    ]
     assert queue.messages == []
     assert queue.acknowledged == ["m-1"]
     assert sleep.calls == []
@@ -220,18 +284,26 @@ def test_persistently_failing_job_is_attempted_max_attempts_times(
         handled += 1
 
     assert handled == MAX_ATTEMPTS
-    assert service.get_job(job.id).status is JobStatus.FAILED
+    assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
     assert queue.acknowledged == ["1", "2", "3"]
+    assert queue.pending == {}
     assert sleep.calls == [1, 2]
+    [entry] = queue.dead_letters
+    assert [a.outcome for a in entry.attempts] == [AttemptOutcome.FAILED] * MAX_ATTEMPTS
 
 
-def test_message_for_unknown_job_is_acknowledged_without_crashing(
+def test_message_for_unknown_job_is_dead_lettered_without_retrying(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
     message = QueueMessage("m-1", uuid4())
 
     handle(message, service, queue, tmp_path, sleep)
 
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.JOB_NOT_FOUND
+    assert entry.job_id == message.job_id
+    assert entry.error
+    assert entry.attempts == ()
     assert queue.acknowledged == ["m-1"]
     assert queue.messages == []
     assert sleep.calls == []
@@ -257,7 +329,7 @@ def test_failure_before_processing_starts_is_retried(
     assert queue.acknowledged == ["m-1"]
 
 
-def test_failure_before_processing_starts_on_final_attempt_marks_job_failed(
+def test_failure_before_processing_starts_on_final_attempt_dead_letters_job(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
     job = queued_job(service, valid_image(tmp_path))
@@ -272,8 +344,10 @@ def test_failure_before_processing_starts_on_final_attempt_marks_job_failed(
     )
 
     job = service.get_job(job.id)
-    assert job.status is JobStatus.FAILED
+    assert job.status is JobStatus.DEAD_LETTERED
     assert job.error
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.MAX_ATTEMPTS_EXCEEDED
     assert queue.messages == []
     assert queue.acknowledged == ["m-1"]
 
@@ -371,14 +445,29 @@ def test_poll_once_reports_idle_when_nothing_to_do() -> None:
 
 
 @pytest.mark.parametrize("source", ["dequeued", "reclaimed"])
-def test_poll_once_acknowledges_malformed_message_without_crashing(source: str) -> None:
+def test_poll_once_dead_letters_malformed_message(source: str) -> None:
     error = MalformedMessageError("9-0", {"job_id": "garbage"})
     queue = ScriptedQueue(**{source: error})
     handled: list[QueueMessage] = []
 
     assert poll_once(queue, "worker-1", handled.append) is PollOutcome.HANDLED
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.MALFORMED_MESSAGE
+    assert entry.job_id is None
+    assert entry.error
+    assert entry.original_message_id == "9-0"
+    assert entry.original_fields == {"job_id": "garbage"}
     assert queue.acknowledged == ["9-0"]
     assert handled == []
+
+
+def test_poll_once_dead_letters_entry_with_no_fields() -> None:
+    queue = ScriptedQueue(reclaimed=MalformedMessageError("9-0", None))
+
+    poll_once(queue, "worker-1", lambda message: None)
+
+    [entry] = queue.dead_letters
+    assert entry.original_fields == {}
 
 
 def test_poll_once_reports_handler_error_and_leaves_message_pending() -> None:
@@ -400,16 +489,78 @@ def test_poll_once_propagates_queue_errors() -> None:
         poll_once(queue, "worker-1", lambda message: None)
 
 
-def test_message_for_dead_lettered_job_is_acknowledged_without_processing(
-    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+@pytest.mark.parametrize(
+    ("last_outcome", "reason"),
+    [
+        (AttemptOutcome.FAILED, DeadLetterReason.MAX_ATTEMPTS_EXCEEDED),
+        (AttemptOutcome.ABANDONED, DeadLetterReason.REPEATED_CRASHES),
+    ],
+)
+def test_redelivered_message_for_dead_lettered_job_completes_the_move(
+    service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    tmp_path: Path,
+    last_outcome: AttemptOutcome,
+    reason: DeadLetterReason,
 ) -> None:
+    # The job was marked DEAD_LETTERED but the worker died before the Redis
+    # transaction, so the message is still pending and has been reclaimed.
     job = queued_job(service, valid_image(tmp_path))
-    job.transition_to(JobStatus.FAILED)
-    job.transition_to(JobStatus.DEAD_LETTERED)
+    attempt = service.start_attempt(job.id, "worker-a")
+    service.finish_attempt(attempt, last_outcome, "boom")
+    service.fail_job(job.id, "boom")
+    service.dead_letter_job(job.id)
 
     handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
 
     assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
-    assert service.get_attempts(job.id) == []
+    [entry] = queue.dead_letters
+    assert entry.reason is reason
+    assert entry.error == "boom"
+    assert [a.outcome for a in entry.attempts] == [last_outcome]
+    assert len(service.get_attempts(job.id)) == 1
     assert queue.acknowledged == ["m-1"]
     assert queue.messages == []
+
+
+class FailingDeadLetterQueue(InMemoryJobQueue):
+    """Fails the first dead_letter call, as if Redis dropped the connection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next_dead_letter = True
+
+    def dead_letter(self, entry: DeadLetter) -> str:
+        if self.fail_next_dead_letter:
+            self.fail_next_dead_letter = False
+            raise ConnectionError("redis unavailable")
+        return super().dead_letter(entry)
+
+
+def test_dead_letter_interrupted_after_database_update_completes_on_reclaim(
+    service: JobService, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    queue = FailingDeadLetterQueue()
+    job = queued_job(service, tmp_path / "missing.png")
+    queue.enqueue(job.id, attempt=MAX_ATTEMPTS - 1)
+    message = queue.dequeue("worker-1")
+    assert message is not None
+
+    with pytest.raises(ConnectionError):
+        handle(message, service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
+    assert set(queue.pending) == {message.message_id}
+    assert queue.dead_letters == []
+
+    reclaimed = queue.recover_stale("rescuer", min_idle_ms=0)
+    assert reclaimed is not None
+    handle(reclaimed, service, queue, tmp_path, sleep)
+
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.MAX_ATTEMPTS_EXCEEDED
+    assert queue.pending == {}
+    assert len(service.get_attempts(job.id)) == 1
+
+
