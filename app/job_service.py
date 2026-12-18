@@ -101,6 +101,22 @@ class JobService:
         self._store.update_job(job)
         return job
 
+    def replay_job(self, job_id: UUID) -> Job:
+        """Return a dead-lettered job to QUEUED for an operator replay.
+
+        The last error is cleared because the job is starting over; every
+        earlier error remains in its attempt history.
+        """
+        job = self.get_job(job_id)
+        # transition_to alone would also accept PENDING and RETRYING, which
+        # are not replays.
+        if job.status is not JobStatus.DEAD_LETTERED:
+            raise InvalidJobTransitionError(job.status, JobStatus.QUEUED)
+        job.transition_to(JobStatus.QUEUED)
+        job.error = None
+        self._store.update_job(job)
+        return job
+
     def process_job(self, job_id: UUID, output_path: Path, max_size: tuple[int, int]) -> Job:
         job = self.get_job(job_id)
         job.transition_to(new_status=JobStatus.PROCESSING)
