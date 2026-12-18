@@ -164,3 +164,19 @@ def test_abandon_open_attempts_through_service(tmp_path: Path) -> None:
 
     assert service.abandon_open_attempts(job.id) == 1
     assert service.get_attempts(job.id)[0].outcome is AttemptOutcome.ABANDONED
+
+
+def test_successful_retry_clears_previous_error(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    input_path = tmp_path / "input.png"
+    job = service.queue_job(service.create_job(input_path).id)
+    with pytest.raises(FileNotFoundError):
+        service.process_job(job.id, tmp_path / "out.png", (200, 200))
+    assert service.get_job(job.id).error
+
+    Image.new("RGB", (400, 400), color="blue").save(input_path)
+    service.reset_to_queued(job.id)
+    completed = service.process_job(job.id, tmp_path / "out.png", (200, 200))
+
+    assert completed.status is JobStatus.COMPLETED
+    assert completed.error is None

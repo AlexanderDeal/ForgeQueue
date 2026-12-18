@@ -125,6 +125,9 @@ class JobService:
         try:
             create_thumbnail(input_path=job.input_path, output_path=output_path, max_size=max_size)
             job.output_path = output_path
+            # The error describes the latest failure, which a success
+            # supersedes; every failure is still in the attempt history.
+            job.error = None
             job.transition_to(new_status=JobStatus.COMPLETED)
             self._store.update_job(job)
 

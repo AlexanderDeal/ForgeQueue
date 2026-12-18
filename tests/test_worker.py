@@ -564,3 +564,24 @@ def test_dead_letter_interrupted_after_database_update_completes_on_reclaim(
     assert len(service.get_attempts(job.id)) == 1
 
 
+
+
+def test_job_that_fails_then_succeeds_reports_no_error(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    input_path = tmp_path / "late.png"
+    job = queued_job(service, input_path)
+    queue.enqueue(job.id)
+    handle(queue.dequeue("worker-1"), service, queue, tmp_path, sleep)
+    assert service.get_job(job.id).error
+
+    Image.new("RGB", (400, 300), color="green").save(input_path)
+    handle(queue.dequeue("worker-1"), service, queue, tmp_path, sleep)
+
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.COMPLETED
+    assert job.error is None
+    assert [a.outcome for a in service.get_attempts(job.id)] == [
+        AttemptOutcome.FAILED,
+        AttemptOutcome.SUCCEEDED,
+    ]
