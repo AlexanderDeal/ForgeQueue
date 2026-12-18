@@ -144,3 +144,23 @@ def test_reset_to_queued_does_not_resurrect_dead_lettered_job(tmp_path: Path) ->
         service.reset_to_queued(job.id)
 
     assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
+
+
+def test_dead_letter_job_moves_failed_job_to_dead_lettered(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.queue_job(service.create_job(tmp_path / "input.png").id)
+    service.fail_job(job.id, "boom")
+
+    dead = service.dead_letter_job(job.id)
+
+    assert dead.status is JobStatus.DEAD_LETTERED
+    assert dead.error == "boom"
+
+
+def test_abandon_open_attempts_through_service(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.create_job(tmp_path / "input.png")
+    service.start_attempt(job.id, "crashed-worker")
+
+    assert service.abandon_open_attempts(job.id) == 1
+    assert service.get_attempts(job.id)[0].outcome is AttemptOutcome.ABANDONED

@@ -142,3 +142,32 @@ def test_returned_attempts_do_not_alias_stored_state(store: JobStoreProtocol) ->
     [stored] = store.list_attempts(job.id)
     assert stored.outcome is None
     assert stored.worker == "worker-a"
+
+
+def test_abandon_open_attempts_closes_only_open_attempts(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+    store.finish_attempt(job.id, 1, AttemptOutcome.FAILED, T0, "first error")
+    store.start_attempt(job.id, "worker-b", T0 + timedelta(seconds=5))
+    abandoned_at = T0 + timedelta(minutes=1)
+
+    abandoned = store.abandon_open_attempts(job.id, abandoned_at)
+
+    first, second = store.list_attempts(job.id)
+    assert abandoned == 1
+    assert first.outcome is AttemptOutcome.FAILED
+    assert second.outcome is AttemptOutcome.ABANDONED
+    assert second.error == ABANDONED_ATTEMPT_ERROR
+    assert as_utc(second.finished_at) == abandoned_at
+
+
+def test_abandon_open_attempts_without_open_attempts_is_a_no_op(
+    store: JobStoreProtocol,
+) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+    store.finish_attempt(job.id, 1, AttemptOutcome.SUCCEEDED, T0)
+
+    assert store.abandon_open_attempts(job.id, T0) == 0
+    assert store.abandon_open_attempts(saved_job(store).id, T0) == 0
+    assert store.list_attempts(job.id)[0].outcome is AttemptOutcome.SUCCEEDED

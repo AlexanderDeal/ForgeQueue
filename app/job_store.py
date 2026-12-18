@@ -42,6 +42,10 @@ class JobStoreProtocol(Protocol):
         """Return the job's attempts ordered by attempt number."""
         ...
 
+    def abandon_open_attempts(self, job_id: UUID, abandoned_at: datetime) -> int:
+        """Close the job's open attempts as ABANDONED and return how many."""
+        ...
+
 
 class JobStore:
     def __init__(self) -> None:
@@ -63,15 +67,8 @@ class JobStore:
     def start_attempt(self, job_id: UUID, worker: str, started_at: datetime) -> JobAttempt:
         if job_id not in self._jobs:
             raise KeyError(job_id)
+        self.abandon_open_attempts(job_id, started_at)
         attempts = self._attempts.setdefault(job_id, [])
-        for index, attempt in enumerate(attempts):
-            if attempt.outcome is None:
-                attempts[index] = replace(
-                    attempt,
-                    outcome=AttemptOutcome.ABANDONED,
-                    finished_at=started_at,
-                    error=ABANDONED_ATTEMPT_ERROR,
-                )
         attempt = JobAttempt(
             job_id=job_id,
             attempt_number=len(attempts) + 1,
@@ -100,3 +97,17 @@ class JobStore:
 
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
         return [replace(attempt) for attempt in self._attempts.get(job_id, [])]
+
+    def abandon_open_attempts(self, job_id: UUID, abandoned_at: datetime) -> int:
+        attempts = self._attempts.get(job_id, [])
+        abandoned = 0
+        for index, attempt in enumerate(attempts):
+            if attempt.outcome is None:
+                attempts[index] = replace(
+                    attempt,
+                    outcome=AttemptOutcome.ABANDONED,
+                    finished_at=abandoned_at,
+                    error=ABANDONED_ATTEMPT_ERROR,
+                )
+                abandoned += 1
+        return abandoned

@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, update
 from sqlalchemy.orm import Session
 
 from app.database_models import JobAttemptRecord, JobRecord
@@ -43,6 +43,22 @@ def record_to_attempt(record: JobAttemptRecord) -> JobAttempt:
         finished_at=record.finished_at,
         outcome=AttemptOutcome(record.outcome) if record.outcome is not None else None,
         error=record.error,
+    )
+
+
+def _abandon_open_attempts(job_id: UUID, abandoned_at: datetime):
+    return (
+        update(JobAttemptRecord)
+        .where(
+            JobAttemptRecord.job_id == job_id,
+            JobAttemptRecord.outcome.is_(None),
+        )
+        .values(
+            outcome=AttemptOutcome.ABANDONED.value,
+            finished_at=abandoned_at,
+            error=ABANDONED_ATTEMPT_ERROR,
+        )
+        .execution_options(synchronize_session=False)
     )
 
 
@@ -92,16 +108,7 @@ class DatabaseJobStore:
                 if job is None:
                     raise KeyError(job_id)
 
-                open_attempts = session.scalars(
-                    select(JobAttemptRecord).where(
-                        JobAttemptRecord.job_id == job_id,
-                        JobAttemptRecord.outcome.is_(None),
-                    )
-                ).all()
-                for open_attempt in open_attempts:
-                    open_attempt.outcome = AttemptOutcome.ABANDONED.value
-                    open_attempt.finished_at = started_at
-                    open_attempt.error = ABANDONED_ATTEMPT_ERROR
+                session.execute(_abandon_open_attempts(job_id, started_at))
 
                 last_number = session.scalar(
                     select(func.max(JobAttemptRecord.attempt_number)).where(
@@ -143,3 +150,9 @@ class DatabaseJobStore:
                 .order_by(JobAttemptRecord.attempt_number)
             )
             return [record_to_attempt(record) for record in records]
+
+    def abandon_open_attempts(self, job_id: UUID, abandoned_at: datetime) -> int:
+        with Session(self._engine) as session:
+            with session.begin():
+                result = session.execute(_abandon_open_attempts(job_id, abandoned_at))
+                return result.rowcount

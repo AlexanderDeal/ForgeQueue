@@ -91,6 +91,16 @@ class JobService:
     def get_attempts(self, job_id: UUID) -> list[JobAttempt]:
         return self._store.list_attempts(job_id)
 
+    def abandon_open_attempts(self, job_id: UUID) -> int:
+        """Close attempts left open by a worker that died. Returns how many."""
+        return self._store.abandon_open_attempts(job_id, datetime.now(timezone.utc))
+
+    def dead_letter_job(self, job_id: UUID) -> Job:
+        job = self.get_job(job_id)
+        job.transition_to(JobStatus.DEAD_LETTERED)
+        self._store.update_job(job)
+        return job
+
     def process_job(self, job_id: UUID, output_path: Path, max_size: tuple[int, int]) -> Job:
         job = self.get_job(job_id)
         job.transition_to(new_status=JobStatus.PROCESSING)
