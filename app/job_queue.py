@@ -73,6 +73,33 @@ class JobQueueProtocol(Protocol):
 
     def get_dead_letter(self, dead_letter_id: str) -> DeadLetter | None: ...
 
+    def count_dead_letters(self) -> int: ...
+
+    def replay_dead_letter(self, dead_letter_id: str, job_id: UUID) -> str | None:
+        """Remove the entry and enqueue job_id with a fresh retry budget.
+
+        The job is enqueued only if this call removed the entry, so replaying
+        the same entry twice, even concurrently, enqueues it once. Returns the
+        new message ID, or None if the entry was already gone.
+        """
+        ...
+
+    def discard_dead_letter(self, dead_letter_id: str) -> bool:
+        """Delete the entry without replaying it. Returns False if absent."""
+        ...
+
+
+# Deletes the dead-letter entry and enqueues the job only if the delete
+# removed something. MULTI/EXEC cannot branch on a command's result, but a
+# Lua script runs atomically and can, which makes concurrent replays of the
+# same entry enqueue the job once.
+_REPLAY_SCRIPT = """
+if redis.call('XDEL', KEYS[1], ARGV[1]) == 1 then
+    return redis.call('XADD', KEYS[2], '*', 'job_id', ARGV[2], 'attempt', '0')
+end
+return false
+"""
+
 
 class RedisJobQueue:
     def __init__(
@@ -86,6 +113,7 @@ class RedisJobQueue:
         self._stream = stream
         self._group = group
         self._dead_letter_stream = dead_letter_stream or f"{stream}:dead"
+        self._replay_script = client.register_script(_REPLAY_SCRIPT)
         try:
             self._client.xgroup_create(stream, group, id="0", mkstream=True)
         except ResponseError as exc:
@@ -179,6 +207,19 @@ class RedisJobQueue:
         entry_id, fields = entries[0]
         return decode_dead_letter(str(entry_id), fields)
 
+    def count_dead_letters(self) -> int:
+        return int(self._client.xlen(self._dead_letter_stream))
+
+    def replay_dead_letter(self, dead_letter_id: str, job_id: UUID) -> str | None:
+        message_id = self._replay_script(
+            keys=[self._dead_letter_stream, self._stream],
+            args=[dead_letter_id, str(job_id)],
+        )
+        return str(message_id) if message_id is not None else None
+
+    def discard_dead_letter(self, dead_letter_id: str) -> bool:
+        return self._client.xdel(self._dead_letter_stream, dead_letter_id) == 1
+
 
 def _stream_id_key(entry_id: str) -> tuple[int, int]:
     milliseconds, _, sequence = entry_id.partition("-")
@@ -199,6 +240,7 @@ class InMemoryJobQueue:
         self.acknowledged: list[str] = []
         self.dead_letters: list[DeadLetter] = []
         self._delivered_at: dict[str, float] = {}
+        self._next_dead_letter_id = 1
         self._next_id = 1
 
     def enqueue(self, job_id: UUID, attempt: int = 0) -> str:
@@ -232,7 +274,8 @@ class InMemoryJobQueue:
         return None
 
     def dead_letter(self, entry: DeadLetter) -> str:
-        dead_letter_id = f"{len(self.dead_letters) + 1}-0"
+        dead_letter_id = f"{self._next_dead_letter_id}-0"
+        self._next_dead_letter_id += 1
         self.dead_letters.append(replace(entry, dead_letter_id=dead_letter_id))
         self.acknowledge(entry.original_message_id)
         return dead_letter_id
@@ -252,6 +295,21 @@ class InMemoryJobQueue:
             if entry.dead_letter_id == dead_letter_id:
                 return entry
         return None
+
+    def count_dead_letters(self) -> int:
+        return len(self.dead_letters)
+
+    def replay_dead_letter(self, dead_letter_id: str, job_id: UUID) -> str | None:
+        if not self.discard_dead_letter(dead_letter_id):
+            return None
+        return self.enqueue(job_id, attempt=0)
+
+    def discard_dead_letter(self, dead_letter_id: str) -> bool:
+        for index, entry in enumerate(self.dead_letters):
+            if entry.dead_letter_id == dead_letter_id:
+                del self.dead_letters[index]
+                return True
+        return False
 
     def _mark_delivered(self, message: QueueMessage) -> None:
         self.pending[message.message_id] = message

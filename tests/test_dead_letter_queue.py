@@ -124,3 +124,56 @@ def test_dead_letter_of_already_settled_message_still_records_entry(
     dead_letter_id = harness.queue.dead_letter(entry_for(message))
 
     assert harness.queue.get_dead_letter(dead_letter_id) is not None
+
+
+def test_dead_letters_are_counted(harness: QueueHarness) -> None:
+    assert harness.queue.count_dead_letters() == 0
+
+    for _ in range(2):
+        harness.queue.dead_letter(entry_for(delivered(harness)))
+
+    assert harness.queue.count_dead_letters() == 2
+
+
+def test_replay_removes_entry_and_enqueues_fresh_message(harness: QueueHarness) -> None:
+    message = delivered(harness)
+    dead_letter_id = harness.queue.dead_letter(entry_for(message))
+
+    new_message_id = harness.queue.replay_dead_letter(dead_letter_id, message.job_id)
+
+    assert new_message_id is not None
+    assert harness.queue.get_dead_letter(dead_letter_id) is None
+    replayed = harness.queue.dequeue("consumer-a", timeout_ms=100)
+    assert replayed is not None
+    assert replayed.message_id == new_message_id
+    assert replayed.job_id == message.job_id
+    assert replayed.attempt == 0
+
+
+def test_replay_of_already_removed_entry_enqueues_nothing(harness: QueueHarness) -> None:
+    # Two operators replaying the same entry must not enqueue the job twice.
+    message = delivered(harness)
+    dead_letter_id = harness.queue.dead_letter(entry_for(message))
+    assert harness.queue.replay_dead_letter(dead_letter_id, message.job_id) is not None
+    harness.queue.dequeue("consumer-a", timeout_ms=100)
+
+    assert harness.queue.replay_dead_letter(dead_letter_id, message.job_id) is None
+    assert harness.queue.dequeue("consumer-a", timeout_ms=10) is None
+
+
+def test_discard_removes_entry_once(harness: QueueHarness) -> None:
+    dead_letter_id = harness.queue.dead_letter(entry_for(delivered(harness)))
+
+    assert harness.queue.discard_dead_letter(dead_letter_id) is True
+    assert harness.queue.discard_dead_letter(dead_letter_id) is False
+    assert harness.queue.get_dead_letter(dead_letter_id) is None
+    assert harness.queue.count_dead_letters() == 0
+
+
+def test_dead_letter_ids_are_not_reused_after_removal(harness: QueueHarness) -> None:
+    first = harness.queue.dead_letter(entry_for(delivered(harness)))
+    harness.queue.discard_dead_letter(first)
+
+    second = harness.queue.dead_letter(entry_for(delivered(harness)))
+
+    assert second != first

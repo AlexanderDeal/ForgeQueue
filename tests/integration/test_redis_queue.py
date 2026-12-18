@@ -5,11 +5,14 @@ crash recovery relies on, and an in-memory double cannot show that they
 behave as the worker assumes.
 """
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
 from redis import Redis
 
+from app.dead_letter import DeadLetter, DeadLetterReason
 from app.job_queue import MalformedMessageError, RedisJobQueue
 
 
@@ -122,3 +125,28 @@ def test_constructing_queue_again_reuses_existing_group(
 
     assert message is not None
     assert message.job_id == job_id
+
+
+def test_concurrent_replays_of_one_entry_enqueue_the_job_once(
+    redis_client: Redis, redis_queue: RedisJobQueue
+) -> None:
+    job_id = uuid4()
+    redis_queue.enqueue(job_id)
+    message = redis_queue.dequeue("consumer-a", timeout_ms=100)
+    assert message is not None
+    dead_letter_id = redis_queue.dead_letter(
+        DeadLetter(message.message_id, DeadLetterReason.MAX_ATTEMPTS_EXCEEDED, job_id, "boom", {})
+    )
+    operators = 8
+    barrier = threading.Barrier(operators)
+
+    def replay(_: int) -> str | None:
+        barrier.wait()
+        return redis_queue.replay_dead_letter(dead_letter_id, job_id)
+
+    with ThreadPoolExecutor(operators) as pool:
+        results = list(pool.map(replay, range(operators)))
+
+    assert len([r for r in results if r is not None]) == 1
+    assert redis_queue.dequeue("consumer-a", timeout_ms=100) is not None
+    assert redis_queue.dequeue("consumer-a", timeout_ms=10) is None
