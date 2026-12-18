@@ -28,10 +28,14 @@ def as_utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=timezone.utc)
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
 def store(request: pytest.FixtureRequest) -> Iterator[JobStoreProtocol]:
     if request.param == "memory":
         yield JobStore()
+        return
+    if request.param == "postgres":
+        # Skipped unless FORGEQUEUE_TEST_DATABASE_URL is set; see conftest.py.
+        yield DatabaseJobStore(request.getfixturevalue("clean_postgres"))
         return
     engine = create_engine("sqlite+pysqlite:///:memory:")
     Base.metadata.create_all(engine)

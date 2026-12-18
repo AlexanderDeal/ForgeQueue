@@ -1,0 +1,73 @@
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import make_url
+
+ROOT = Path(__file__).resolve().parents[1]
+
+TEST_DATABASE_URL_ENV = "FORGEQUEUE_TEST_DATABASE_URL"
+# CI sets this so a misconfigured service fails the build instead of
+# silently skipping every integration test.
+REQUIRE_INTEGRATION_ENV = "FORGEQUEUE_REQUIRE_INTEGRATION"
+
+
+def alembic_config() -> Config:
+    # Built without alembic.ini so env.py does not call logging.fileConfig,
+    # which would disable the application's loggers for the rest of the run.
+    config = Config()
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    return config
+
+
+def skip_or_fail(reason: str) -> None:
+    if os.getenv(REQUIRE_INTEGRATION_ENV) == "1":
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
+@pytest.fixture(scope="session")
+def postgres_migration_env() -> Iterator[None]:
+    """Point the application's database settings at the test database.
+
+    Alembic's env.py reads the same FORGEQUEUE_DB_* variables as the
+    application, so migrations here run through the production code path.
+    """
+    raw_url = os.getenv(TEST_DATABASE_URL_ENV)
+    if not raw_url:
+        skip_or_fail(f"{TEST_DATABASE_URL_ENV} is not set")
+    url = make_url(raw_url)
+    if "test" not in (url.database or ""):
+        # The fixture drops the public schema; refuse anything that does not
+        # look like a disposable test database.
+        pytest.fail(f"Refusing to reset non-test database {url.database!r}")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("FORGEQUEUE_DB_USER", url.username or "")
+        patch.setenv("FORGEQUEUE_DB_PASSWORD", url.password or "")
+        patch.setenv("FORGEQUEUE_DB_HOST", url.host or "localhost")
+        patch.setenv("FORGEQUEUE_DB_PORT", str(url.port or 5432))
+        patch.setenv("FORGEQUEUE_DB_NAME", url.database or "")
+        yield
+
+
+@pytest.fixture(scope="session")
+def postgres_engine(postgres_migration_env: None) -> Iterator[Engine]:
+    """An engine for a test database migrated from empty to the latest revision."""
+    engine = create_engine(make_url(os.environ[TEST_DATABASE_URL_ENV]))
+    with engine.begin() as connection:
+        connection.execute(text("DROP SCHEMA public CASCADE"))
+        connection.execute(text("CREATE SCHEMA public"))
+    command.upgrade(alembic_config(), "head")
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def clean_postgres(postgres_engine: Engine) -> Iterator[Engine]:
+    yield postgres_engine
+    with postgres_engine.begin() as connection:
+        connection.execute(text("TRUNCATE jobs CASCADE"))

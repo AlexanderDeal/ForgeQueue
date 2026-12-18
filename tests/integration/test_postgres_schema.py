@@ -1,0 +1,120 @@
+"""Integration tests against a real PostgreSQL database.
+
+These verify what SQLite-backed unit tests cannot: that the Alembic
+migrations produce the schema the ORM models describe, that PostgreSQL
+enforces the constraints, and that row locking serializes attempt numbers.
+"""
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from sqlalchemy import Engine, func, insert, select, text
+from sqlalchemy.exc import IntegrityError
+
+from app.database_job_store import DatabaseJobStore
+from app.database_models import Base, JobAttemptRecord
+from app.models import AttemptOutcome, Job
+from tests.conftest import alembic_config
+
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def saved_job(engine: Engine) -> Job:
+    job = Job(input_path=Path("storage/uploads/input.png"))
+    DatabaseJobStore(engine).add_job(job)
+    return job
+
+
+def test_migrated_schema_matches_orm_models(postgres_engine: Engine) -> None:
+    with postgres_engine.connect() as connection:
+        differences = compare_metadata(
+            MigrationContext.configure(connection), Base.metadata
+        )
+
+    assert differences == []
+
+
+def test_every_migration_downgrades_and_reapplies(postgres_engine: Engine) -> None:
+    config = alembic_config()
+
+    command.downgrade(config, "base")
+    with postgres_engine.connect() as connection:
+        remaining = connection.scalar(
+            text(
+                "SELECT count(*) FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
+            )
+        )
+    command.upgrade(config, "head")
+
+    assert remaining == 0
+
+
+def insert_attempt(engine: Engine, **overrides: object) -> None:
+    values = {
+        "job_id": overrides.pop("job_id", None) or saved_job(engine).id,
+        "attempt_number": 1,
+        "worker": "worker-a",
+        "started_at": NOW,
+    }
+    values.update(overrides)
+    with engine.begin() as connection:
+        connection.execute(insert(JobAttemptRecord), values)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"outcome": "EXPLODED"},
+        {"attempt_number": 0},
+        {"job_id": uuid4()},
+    ],
+    ids=["unknown-outcome", "attempt-number-zero", "missing-job"],
+)
+def test_database_rejects_invalid_attempts(
+    clean_postgres: Engine, overrides: dict[str, object]
+) -> None:
+    with pytest.raises(IntegrityError):
+        insert_attempt(clean_postgres, **overrides)
+
+
+def test_deleting_job_deletes_its_attempts(clean_postgres: Engine) -> None:
+    job = saved_job(clean_postgres)
+    DatabaseJobStore(clean_postgres).start_attempt(job.id, "worker-a", NOW)
+
+    with clean_postgres.begin() as connection:
+        connection.execute(text("DELETE FROM jobs WHERE id = :id"), {"id": job.id})
+        remaining = connection.scalar(select(func.count()).select_from(JobAttemptRecord))
+
+    assert remaining == 0
+
+
+def test_concurrent_attempt_starts_get_distinct_numbers(clean_postgres: Engine) -> None:
+    store = DatabaseJobStore(clean_postgres)
+    job = saved_job(clean_postgres)
+    workers = 8
+    starts_per_worker = 5
+    barrier = threading.Barrier(workers)
+
+    def start_many(worker_index: int) -> list[int]:
+        barrier.wait()
+        return [
+            store.start_attempt(job.id, f"worker-{worker_index}", NOW).attempt_number
+            for _ in range(starts_per_worker)
+        ]
+
+    with ThreadPoolExecutor(workers) as pool:
+        numbers = [n for batch in pool.map(start_many, range(workers)) for n in batch]
+
+    total = workers * starts_per_worker
+    attempts = store.list_attempts(job.id)
+    assert sorted(numbers) == list(range(1, total + 1))
+    assert [a.outcome for a in attempts].count(None) == 1
+    assert [a.outcome for a in attempts].count(AttemptOutcome.ABANDONED) == total - 1
