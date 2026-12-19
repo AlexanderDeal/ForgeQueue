@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Lets GitHub Actions deploy ForgeQueue without stored AWS keys. GitHub signs
+  a token for each workflow run, and AWS exchanges it for temporary
+  credentials. Only the main branch of one repository is trusted. Nothing in
+  this stack is billed, so it can stay when the application stack is deleted.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      GitHub Actions run on main -> OIDC token -> STS -> DeployRole -> SSM
+      Run Command, deploy document only -> instance tagged Project=forgequeue
+    must:
+      - no access keys; no wildcard in the trusted subject
+      - separate from the app stack, so the role survives its teardown
+
+Parameters:
+  # No defaults on purpose. Anyone reusing this template must name their own
+  # repository instead of trusting this one by accident.
+  GitHubOwner:
+    Type: String
+    Description: GitHub account that owns the repository, with its exact capitalization.
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+  GitHubOwnerId:
+    Type: String
+    Description: Numeric owner ID, shown as owner.id at https://api.github.com/repos/OWNER/REPO.
+    AllowedPattern: '^[0-9]+$'
+  GitHubRepository:
+    Type: String
+    Description: Repository name without the owner, with its exact capitalization.
+    AllowedPattern: '^[A-Za-z0-9._-]+$'
+  GitHubRepositoryId:
+    Type: String
+    Description: Numeric repository ID, shown as id at the same address.
+    AllowedPattern: '^[0-9]+$'
+  AppStackName:
+    Type: String
+    Default: forgequeue
+    Description: Name of the stack created from forgequeue.yaml.
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]*$'
+
+Resources:
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          tells IAM to accept tokens signed by GitHub; by itself it grants
+          nothing, the role trust policy decides who gets in
+        must:
+          - only one provider per URL can exist in an AWS account
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      Tags:
+        - Key: Project
+          Value: forgequeue
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          subject uses GitHub's immutable format, the default for repos
+          created after 2026-07-15: names plus numeric IDs, so a renamed or
+          re-registered account name cannot match. pull requests and other
+          branches have a different subject and are refused
+        must:
+          - StringEquals on sub, never StringLike
+    Properties:
+      Description: Assumed by GitHub Actions on main to deploy ForgeQueue
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:ref:refs/heads/main"
+      Tags:
+        - Key: Project
+          Value: forgequeue
+
+  DeployPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          find the instance, run one fixed document on it, read the result.
+          no S3, IAM, EC2 or CloudFormation changes
+        must:
+          - never AWS-RunShellScript; it runs any command as root
+        guard-suppressions: >-
+          GetCommandInvocation has no resource-level permissions in IAM, so
+          "*" is the only option; it can only read command results
+      guard:
+        SuppressedRules:
+          - IAM_POLICYDOCUMENT_NO_WILDCARD_RESOURCE
+    Properties:
+      Description: Run the ForgeQueue deploy document on ForgeQueue instances
+      Roles:
+        - !Ref DeployRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: FindInstance
+            Effect: Allow
+            Action: cloudformation:DescribeStacks
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+          - Sid: RunDeployDocument
+            Effect: Allow
+            Action: ssm:SendCommand
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${AppStackName}-deploy"
+          - Sid: OnForgeQueueInstances
+            Effect: Allow
+            Action: ssm:SendCommand
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+            Condition:
+              StringEquals:
+                ssm:resourceTag/Project: forgequeue
+          - Sid: ReadResult
+            Effect: Allow
+            Action: ssm:GetCommandInvocation
+            Resource: "*"
+
+Outputs:
+  DeployRoleArn:
+    Description: Role for the workflow to assume, stored as a GitHub repository variable
+    Value: !GetAtt DeployRole.Arn

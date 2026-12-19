@@ -292,6 +292,7 @@ compose.s3-local.yaml   Override that runs the stack against a fake S3
 compose.prod.yaml       Single-server production stack
 deploy/create-env.sh    Generates the production .env on the server
 infra/forgequeue.yaml   CloudFormation template for the AWS deployment
+infra/forgequeue-github.yaml  Keyless AWS sign-in for GitHub Actions
 Dockerfile              Shared API and worker image
 ```
 
