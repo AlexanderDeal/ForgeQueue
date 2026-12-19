@@ -81,3 +81,10 @@ def test_no_aws_credentials_are_configured(compose: dict[str, Any]) -> None:
     text = (ROOT / "compose.prod.yaml").read_text(encoding="utf-8")
     assert "AWS_ACCESS_KEY_ID" not in text
     assert "AWS_SECRET_ACCESS_KEY" not in text
+
+
+def test_every_application_service_runs_the_same_image(compose: dict[str, Any]) -> None:
+    # FORGEQUEUE_IMAGE selects a published image. Without it, Compose builds
+    # one locally, so the migration, API and workers can never be mixed.
+    images = {compose["services"][name]["image"] for name in ("migrate", "api", "worker")}
+    assert images == {"${FORGEQUEUE_IMAGE:-forgequeue:local}"}

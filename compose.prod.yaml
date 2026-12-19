@@ -4,6 +4,9 @@
 #   deploy/create-env.sh <bucket> <region>     # once; writes .env (mode 600)
 #   docker compose -f compose.prod.yaml up -d --build
 #
+# That builds the image here. To run a published one instead, set
+# FORGEQUEUE_IMAGE to it and use --no-build.
+#
 # Every secret or deployment value comes from .env. ${NAME:?...} makes
 # Compose refuse to start when one is missing, so there is no default
 # password to fall back to. No AWS keys appear here: boto3 finds the
@@ -63,6 +66,7 @@ services:
   # Runs once per deployment and exits; it must not restart.
   migrate:
     build: .
+    image: ${FORGEQUEUE_IMAGE:-forgequeue:local}
     logging: *logging
     command: ["alembic", "upgrade", "head"]
     environment: *app-environment
@@ -72,6 +76,7 @@ services:
 
   api:
     build: .
+    image: ${FORGEQUEUE_IMAGE:-forgequeue:local}
     restart: unless-stopped
     logging: *logging
     environment: *app-environment
@@ -91,6 +96,7 @@ services:
 
   worker:
     build: .
+    image: ${FORGEQUEUE_IMAGE:-forgequeue:local}
     restart: unless-stopped
     logging: *logging
     command: ["python", "-m", "app.worker"]

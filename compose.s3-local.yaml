@@ -33,6 +33,7 @@ services:
   # moto starts empty, so create the bucket before the API and workers start.
   create-bucket:
     build: .
+    image: ${FORGEQUEUE_IMAGE:-forgequeue:local}
     command:
       - python
       - -c
