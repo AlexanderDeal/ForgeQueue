@@ -185,6 +185,16 @@ To run the whole stack in S3 mode against moto instead of AWS:
 docker compose -f compose.yaml -f compose.s3-local.yaml up -d --build
 ```
 
+### Production Compose file
+
+`compose.prod.yaml` is the stack for a single server: S3 media storage,
+port 80, restart policies, and log rotation capped at three 10 MB files per
+container. PostgreSQL and Redis are not published outside the Compose
+network. It has no default password: `deploy/create-env.sh <bucket>
+<region>` generates one on the server and writes it to `.env` with mode
+600, and Compose refuses to start without it. To try it locally against the
+S3 fake, add `-f compose.s3-local.yaml`.
+
 ## Development without Docker
 
 Python 3.14, PostgreSQL, and Redis must already be running. Create a virtual
@@ -272,6 +282,8 @@ tests/integration/      PostgreSQL and Redis integration tests
 docs/                   Design and benchmark documentation
 compose.yaml            Local multi-service environment
 compose.s3-local.yaml   Override that runs the stack against a fake S3
+compose.prod.yaml       Single-server production stack
+deploy/create-env.sh    Generates the production .env on the server
 Dockerfile              Shared API and worker image
 ```
 

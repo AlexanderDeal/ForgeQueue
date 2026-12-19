@@ -1,0 +1,110 @@
+# Production stack for a single EC2 instance: media in S3, credentials from
+# the instance role, the API on port 80. Run it from the repository folder:
+#
+#   deploy/create-env.sh <bucket> <region>     # once; writes .env (mode 600)
+#   docker compose -f compose.prod.yaml up -d --build
+#
+# Every secret or deployment value comes from .env. ${NAME:?...} makes
+# Compose refuse to start when one is missing, so there is no default
+# password to fall back to. No AWS keys appear here: boto3 finds the
+# instance role through the instance metadata service.
+
+x-logging: &logging
+  # Docker keeps container logs forever by default. Three 10 MB files per
+  # container caps them at about 150 MB in total on the 20 GB disk.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-environment: &app-environment
+  FORGEQUEUE_DB_USER: forgequeue_app
+  FORGEQUEUE_DB_PASSWORD: ${FORGEQUEUE_DB_PASSWORD:?run deploy/create-env.sh first}
+  FORGEQUEUE_DB_HOST: postgres
+  FORGEQUEUE_DB_PORT: "5432"
+  FORGEQUEUE_DB_NAME: forgequeue
+  FORGEQUEUE_REDIS_URL: redis://redis:6379/0
+  FORGEQUEUE_STORAGE_BACKEND: s3
+  FORGEQUEUE_S3_BUCKET: ${FORGEQUEUE_S3_BUCKET:?run deploy/create-env.sh first}
+  FORGEQUEUE_S3_REGION: ${FORGEQUEUE_S3_REGION:?run deploy/create-env.sh first}
+  FORGEQUEUE_LOG_LEVEL: INFO
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_DB: forgequeue
+      POSTGRES_USER: forgequeue_app
+      POSTGRES_PASSWORD: ${FORGEQUEUE_DB_PASSWORD:?run deploy/create-env.sh first}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forgequeue_app -d forgequeue"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # Not published: only containers on this Compose network can reach it.
+    volumes:
+      - postgres-data:/var/lib/postgresql
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    logging: *logging
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - redis-data:/data
+
+  # Runs once per deployment and exits; it must not restart.
+  migrate:
+    build: .
+    logging: *logging
+    command: ["alembic", "upgrade", "head"]
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: .
+    restart: unless-stopped
+    logging: *logging
+    environment: *app-environment
+    ports:
+      - "80:8000"
+    healthcheck:
+      # The slim image has no curl, so use Python.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    restart: unless-stopped
+    logging: *logging
+    command: ["python", "-m", "app.worker"]
+    environment: *app-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    deploy:
+      # One per vCPU on a t4g.small.
+      replicas: 2
+
+volumes:
+  # On the instance's EBS volume, which is deleted with the instance.
+  postgres-data:
+  redis-data:
