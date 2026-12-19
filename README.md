@@ -29,8 +29,10 @@ services, automated tests, and repeatable performance measurement.
 - Unit tests, plus integration tests against real PostgreSQL and Redis, run in
   GitHub Actions CI
 - Media storage on local disk or Amazon S3, selected by configuration. In S3
-  mode results are served through short-lived presigned URLs. The S3 path is
-  tested against moto, a local fake of S3, including a full Compose run
+  mode results are served through short-lived presigned URLs. Automated tests
+  use moto, a local fake of S3; the AWS deployment was checked against real S3
+- A CloudFormation template and [guide](docs/aws-deployment.md) for running the
+  stack on one EC2 instance, with an IAM role instead of stored AWS keys
 - An end-to-end concurrency benchmark
 
 ## Architecture
@@ -308,13 +310,22 @@ Dockerfile              Shared API and worker image
 - A production readiness check should verify PostgreSQL and Redis, rather than
   only returning API process health.
 
-## Cloud deployment path
+## AWS deployment
 
-The same image can be deployed with an API service and a separately scaled
-worker service. One possible AWS design uses ECR, ECS, RDS PostgreSQL,
-ElastiCache Redis, and S3. This repository creates no cloud resources and
-requires no paid services to run locally. In AWS, use task roles instead of
-long-lived credentials and configure budgets before provisioning resources.
+`infra/forgequeue.yaml` creates one `t4g.small` EC2 instance, a private S3
+bucket and an IAM role. The instance runs `compose.prod.yaml`. It reads and
+writes media with the role's temporary credentials, accepts HTTP from one IP
+address, and is managed through AWS Systems Manager instead of SSH.
+
+This was deployed and tested in `us-east-2` on 2026-12-19. It costs about
+$17.51 per month at on-demand prices, or about $5.25 while the `t4g.small`
+free trial applies. Nothing in this repository creates AWS resources unless
+you run the commands in the [deployment guide](docs/aws-deployment.md), which
+covers cost, setup, operation, teardown, and what was and was not tested.
+
+A single instance has no failover and no database backups. A larger deployment
+could move the same image to ECS, with RDS for PostgreSQL and ElastiCache for
+Redis, at a higher cost.
 
 ## License
 
