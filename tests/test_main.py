@@ -15,8 +15,7 @@ from app.main import (
     app,
     get_job_queue,
     get_job_service,
-    get_result_dir,
-    get_upload_dir,
+    get_media_root,
 )
 
 client = TestClient(app)
@@ -47,8 +46,7 @@ def test_frontend() -> None:
 def test_known_job(tmp_path: Path) -> None:
     job_store = JobStore()
     job_service = JobService(job_store=job_store)
-    input_path = tmp_path / "input.png"
-    job = job_service.create_job(input_path)
+    job = job_service.create_job("uploads/input.png")
 
     app.dependency_overrides[get_job_service] = lambda: job_service
     response = client.get(f"/jobs/{job.id}")
@@ -57,8 +55,8 @@ def test_known_job(tmp_path: Path) -> None:
     body = response.json()
     assert body["id"] == str(job.id)
     assert body["status"] == job.status.value
-    assert "input_path" not in body
-    assert "output_path" not in body
+    assert "input_key" not in body
+    assert "output_key" not in body
 
 
 def test_unknown_job() -> None:
@@ -90,8 +88,7 @@ def test_valid_png(tmp_path: Path) -> None:
 
     app.dependency_overrides[get_job_service] = lambda: job_service
     app.dependency_overrides[get_job_queue] = lambda: job_queue
-    app.dependency_overrides[get_upload_dir] = lambda: tmp_path / "uploads"
-    app.dependency_overrides[get_result_dir] = lambda: tmp_path / "results"
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
 
     response = client.post(
         "/jobs",
@@ -108,13 +105,13 @@ def test_valid_png(tmp_path: Path) -> None:
 
     body = response.json()
     job = job_service.get_job(UUID(body["id"]))
-    input_path = job.input_path
+    input_key = job.input_key
 
     assert body["status"] == "QUEUED"
-    assert "input_path" not in body
-    assert "output_path" not in body
+    assert "input_key" not in body
+    assert "output_key" not in body
 
-    assert job.output_path is None
+    assert job.output_key is None
     assert len(job_queue.messages) == 1
     assert job_queue.messages[0].job_id == job.id
     status_response = client.get(f"/jobs/{job.id}")
@@ -122,8 +119,8 @@ def test_valid_png(tmp_path: Path) -> None:
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "QUEUED"
 
-    assert input_path.exists()
-    assert input_path.parent == tmp_path / "uploads"
+    assert input_key.startswith("uploads/") and input_key.endswith(".png")
+    assert (tmp_path / input_key).is_file()
 
 
 def test_format_mismatch_returns_400(tmp_path: Path) -> None:
@@ -138,7 +135,7 @@ def test_format_mismatch_returns_400(tmp_path: Path) -> None:
     job_service = JobService(job_store=job_store)
 
     app.dependency_overrides[get_job_service] = lambda: job_service
-    app.dependency_overrides[get_upload_dir] = lambda: tmp_path
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
 
     response = client.post(
         "/jobs",
@@ -163,7 +160,7 @@ def test_invalid_image_returns_400(tmp_path: Path) -> None:
     job_service = JobService(job_store=job_store)
 
     app.dependency_overrides[get_job_service] = lambda: job_service
-    app.dependency_overrides[get_upload_dir] = lambda: tmp_path
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
 
     response = client.post(
         "/jobs",
@@ -188,7 +185,7 @@ def test_unsupported_media_type_returns_415(tmp_path: Path) -> None:
     job_service = JobService(job_store=job_store)
 
     app.dependency_overrides[get_job_service] = lambda: job_service
-    app.dependency_overrides[get_upload_dir] = lambda: tmp_path
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
 
     response = client.post(
         "/jobs",
@@ -210,7 +207,7 @@ def test_oversized_upload_returns_413(tmp_path: Path) -> None:
     job_service = JobService(job_store=job_store)
 
     app.dependency_overrides[get_job_service] = lambda: job_service
-    app.dependency_overrides[get_upload_dir] = lambda: tmp_path
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
 
     oversized_contents = b"x" * (MAX_UPLOAD_BYTES + 1)
 
@@ -234,23 +231,23 @@ def test_oversized_upload_returns_413(tmp_path: Path) -> None:
 
 
 def test_completed_png(tmp_path: Path) -> None:
-    input_path = tmp_path / "input.png"
-    output_path = tmp_path / "output.png"
-
+    (tmp_path / "uploads").mkdir()
     with Image.new("RGB", (400, 200), color="white") as image:
-        image.save(input_path, format="PNG")
+        image.save(tmp_path / "uploads" / "input.png", format="PNG")
 
     job_store = JobStore()
     job_service = JobService(job_store=job_store)
-    job = job_service.create_job(input_path)
+    job = job_service.create_job("uploads/input.png")
 
     job_service.process_job(
         job_id=job.id,
-        output_path=output_path,
+        media_root=tmp_path,
+        output_key="results/output.png",
         max_size=(200, 200),
     )
 
     app.dependency_overrides[get_job_service] = lambda: job_service
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
     response = client.get(f"/jobs/{job.id}/result")
 
     assert response.status_code == 200
@@ -264,8 +261,7 @@ def test_completed_png(tmp_path: Path) -> None:
 def test_pending_job(tmp_path: Path) -> None:
     job_store = JobStore()
     job_service = JobService(job_store=job_store)
-    input_path = tmp_path / "input.png"
-    job = job_service.create_job(input_path)
+    job = job_service.create_job("uploads/input.png")
 
     app.dependency_overrides[get_job_service] = lambda: job_service
     response = client.get(f"/jobs/{job.id}/result")
@@ -277,24 +273,23 @@ def test_pending_job(tmp_path: Path) -> None:
 def test_completed_job_with_missing_result_file(tmp_path: Path) -> None:
     job_store = JobStore()
     job_service = JobService(job_store=job_store)
-    input_path = tmp_path / "input.png"
-
+    (tmp_path / "uploads").mkdir()
     with Image.new("RGB", (400, 200), color="white") as image:
-        image.save(input_path, format="PNG")
+        image.save(tmp_path / "uploads" / "input.png", format="PNG")
 
-    job = job_service.create_job(input_path)
-    output_path = tmp_path / "output.png"
+    job = job_service.create_job("uploads/input.png")
     job_service.process_job(
         job_id=job.id,
-        output_path=output_path,
+        media_root=tmp_path,
+        output_key="results/output.png",
         max_size=(200, 200),
     )
 
-    assert job.output_path is not None
-    result_path = job.output_path
-    result_path.unlink()
+    assert job.output_key is not None
+    (tmp_path / job.output_key).unlink()
 
     app.dependency_overrides[get_job_service] = lambda: job_service
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
     response = client.get(f"/jobs/{job.id}/result")
 
     assert response.status_code == 404
@@ -323,7 +318,7 @@ def test_upload_raises_and_leaves_upload_dir_empty(
     monkeypatch.setattr(job_service, "create_job", raise_runtime_error)
 
     app.dependency_overrides[get_job_service] = lambda: job_service
-    app.dependency_overrides[get_upload_dir] = lambda: upload_dir
+    app.dependency_overrides[get_media_root] = lambda: tmp_path
 
     with pytest.raises(RuntimeError, match="create_job failed"):
         client.post(

@@ -5,8 +5,8 @@ def test_job_record_has_expected_columns():
     assert set(JobRecord.__table__.columns.keys()) == {
         "id",
         "status",
-        "input_path",
-        "output_path",
+        "input_key",
+        "output_key",
         "error",
         "created_at",
         "updated_at",
@@ -19,8 +19,8 @@ def test_job_record_column_constraints():
     assert table.c.id.primary_key is True
     assert table.c.id.nullable is False
     assert table.c.status.nullable is False
-    assert table.c.input_path.nullable is False
-    assert table.c.output_path.nullable is True
+    assert table.c.input_key.nullable is False
+    assert table.c.output_key.nullable is True
     assert table.c.error.nullable is True
     assert table.c.created_at.nullable is False
     assert table.c.updated_at.nullable is False

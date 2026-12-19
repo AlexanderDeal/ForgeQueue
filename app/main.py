@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -63,12 +63,10 @@ def get_job_queue(request: Request) -> JobQueueProtocol:
     return request.app.state.job_queue
 
 
-def get_result_dir() -> Path:
-    return Path("storage/results")
-
-
-def get_upload_dir() -> Path:
-    return Path("storage/uploads")
+def get_media_root() -> Path:
+    # Must match the worker's FORGEQUEUE_MEDIA_ROOT. Both resolve to
+    # /app/storage in Compose, where the API and workers share a volume.
+    return Path("storage")
 
 
 @app.get("/", response_class=FileResponse, include_in_schema=False)
@@ -85,8 +83,7 @@ def read_health() -> dict[str, str]:
 async def create_job(
     uploaded_file: Annotated[UploadFile, File(...)],
     service: Annotated[JobService, Depends(get_job_service)],
-    upload_dir: Annotated[Path, Depends(get_upload_dir)],
-    result_dir: Annotated[Path, Depends(get_result_dir)],
+    media_root: Annotated[Path, Depends(get_media_root)],
     queue: Annotated[JobQueueProtocol, Depends(get_job_queue)],
 ) -> JobResponse:
     expected_type = SUPPORTED_IMAGE_TYPES.get(uploaded_file.content_type)
@@ -121,18 +118,17 @@ async def create_job(
             detail="Declared content type does not match the image bytes",
         )
 
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
-    input_path = upload_dir / f"{uuid4()}{extension}"
+    input_key = f"uploads/{uuid4()}{extension}"
+    input_path = media_root / input_key
+    input_path.parent.mkdir(parents=True, exist_ok=True)
     input_path.write_bytes(contents)
 
     try:
-        job = service.create_job(input_path)
+        job = service.create_job(input_key)
     except Exception:
         input_path.unlink(missing_ok=True)
         raise
 
-    result_dir.mkdir(parents=True, exist_ok=True)
     service.queue_job(job.id)
     try:
         queue.enqueue(job.id)
@@ -161,15 +157,17 @@ def read_job(
 def read_result(
     job_id: UUID,
     service: Annotated[JobService, Depends(get_job_service)],
+    media_root: Annotated[Path, Depends(get_media_root)],
 ) -> FileResponse:
     try:
         job = service.get_job(job_id)
-        if job.status is not JobStatus.COMPLETED or job.output_path is None:
-            raise HTTPException(status_code=409, detail="Job result is not ready")
-        if not job.output_path.is_file():
-            raise HTTPException(status_code=404, detail="Result file not found",)
-
     except JobNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    return FileResponse(path=job.output_path, filename=job.output_path.name)
+    if job.status is not JobStatus.COMPLETED or job.output_key is None:
+        raise HTTPException(status_code=409, detail="Job result is not ready")
+    result_path = media_root / job.output_key
+    if not result_path.is_file():
+        raise HTTPException(status_code=404, detail="Result file not found")
+
+    return FileResponse(path=result_path, filename=PurePosixPath(job.output_key).name)

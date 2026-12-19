@@ -8,7 +8,6 @@ enforces the constraints, and that row locking serializes attempt numbers.
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -29,7 +28,7 @@ PRE_DEAD_LETTER_REVISION = "a5d46d7ec49d"
 
 
 def saved_job(engine: Engine) -> Job:
-    job = Job(input_path=Path("storage/uploads/input.png"))
+    job = Job(input_key="uploads/input.png")
     DatabaseJobStore(engine).add_job(job)
     return job
 
@@ -129,7 +128,7 @@ def test_database_accepts_every_job_status(
     # compare_metadata does not compare CHECK constraint contents, so this is
     # what catches a JobStatus value missing from the migrated constraint.
     store = DatabaseJobStore(clean_postgres)
-    job = Job(input_path=Path("storage/uploads/input.png"), status=status)
+    job = Job(input_key="uploads/input.png", status=status)
 
     store.add_job(job)
 
@@ -140,7 +139,7 @@ def test_status_downgrade_converts_dead_lettered_jobs_to_failed(
     clean_postgres: Engine,
 ) -> None:
     store = DatabaseJobStore(clean_postgres)
-    job = Job(input_path=Path("storage/uploads/input.png"), status=JobStatus.DEAD_LETTERED)
+    job = Job(input_key="uploads/input.png", status=JobStatus.DEAD_LETTERED)
     store.add_job(job)
     config = alembic_config()
 
@@ -154,3 +153,68 @@ def test_status_downgrade_converts_dead_lettered_jobs_to_failed(
         command.upgrade(config, "head")
 
     assert status == JobStatus.FAILED.value
+
+
+# The revision before input_path/output_path became input_key/output_key.
+PRE_MEDIA_KEY_REVISION = "8ab29cdfe7fc"
+
+# (input_path, output_path) as earlier versions wrote them, then the keys the
+# migration must produce. The API wrote relative paths; the worker wrote
+# absolute ones in Compose (/app/storage/...); running natively on Windows
+# writes backslashes. Values in no known form are left alone.
+LEGACY_MEDIA_PATHS = [
+    ("storage/uploads/a.png", "/app/storage/results/a.png", "uploads/a.png", "results/a.png"),
+    ("storage\\uploads\\b.jpg", "storage\\results\\b.jpg", "uploads/b.jpg", "results/b.jpg"),
+    ("storage/uploads/c.png", None, "uploads/c.png", None),
+    ("elsewhere/d.png", None, "elsewhere/d.png", None),
+]
+
+
+def test_media_key_migration_converts_legacy_paths(clean_postgres: Engine) -> None:
+    config = alembic_config()
+    job_ids = [uuid4() for _ in LEGACY_MEDIA_PATHS]
+
+    command.downgrade(config, PRE_MEDIA_KEY_REVISION)
+    try:
+        with clean_postgres.begin() as connection:
+            for job_id, (input_path, output_path, *_) in zip(job_ids, LEGACY_MEDIA_PATHS):
+                connection.execute(
+                    text(
+                        "INSERT INTO jobs (id, status, input_path, output_path, "
+                        "created_at, updated_at) "
+                        "VALUES (:id, 'COMPLETED', :input_path, :output_path, :now, :now)"
+                    ),
+                    {"id": job_id, "input_path": input_path,
+                     "output_path": output_path, "now": NOW},
+                )
+    finally:
+        command.upgrade(config, "head")
+
+    store = DatabaseJobStore(clean_postgres)
+    converted = [(store.get(i).input_key, store.get(i).output_key) for i in job_ids]
+    assert converted == [(key_in, key_out) for *_, key_in, key_out in LEGACY_MEDIA_PATHS]
+
+
+def test_media_key_downgrade_restores_relative_paths(clean_postgres: Engine) -> None:
+    store = DatabaseJobStore(clean_postgres)
+    job = Job(input_key="uploads/a.png", output_key="results/a.png")
+    other = Job(input_key="elsewhere/d.png")
+    store.add_job(job)
+    store.add_job(other)
+    config = alembic_config()
+
+    command.downgrade(config, PRE_MEDIA_KEY_REVISION)
+    try:
+        with clean_postgres.connect() as connection:
+            rows = dict(
+                (row.id, (row.input_path, row.output_path))
+                for row in connection.execute(
+                    text("SELECT id, input_path, output_path FROM jobs")
+                )
+            )
+    finally:
+        command.upgrade(config, "head")
+
+    # Relative paths resolve from the app's working directory (/app).
+    assert rows[job.id] == ("storage/uploads/a.png", "storage/results/a.png")
+    assert rows[other.id] == ("elsewhere/d.png", None)

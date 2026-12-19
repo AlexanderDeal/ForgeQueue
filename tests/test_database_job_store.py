@@ -1,6 +1,5 @@
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -16,8 +15,8 @@ def test_job_round_trip_database_record() -> None:
     original = Job(
         id=uuid4(),
         status=JobStatus.COMPLETED,
-        input_path=Path("storage/uploads/input.png"),
-        output_path=Path("storage/results/output.png"),
+        input_key="uploads/input.png",
+        output_key="results/output.png",
         error=None,
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         updated_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
@@ -30,12 +29,12 @@ def test_job_round_trip_database_record() -> None:
 
 
 def test_pending_job_round_trip_preserves_none() -> None:
-    original = Job(input_path=Path("storage/uploads/input.png"))
+    original = Job(input_key="uploads/input.png")
 
     record = job_to_record(original)
     restored = record_to_job(record)
 
-    assert record.output_path is None
+    assert record.output_key is None
     assert restored == original
 
 
@@ -43,7 +42,7 @@ def test_add_job_persists_record() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     Base.metadata.create_all(engine)
     store = DatabaseJobStore(engine)
-    job = Job(input_path=Path("storage/uploads/input.png"))
+    job = Job(input_key="uploads/input.png")
 
     store.add_job(job)
 
@@ -53,7 +52,7 @@ def test_add_job_persists_record() -> None:
         assert record is not None
         assert record.id == job.id
         assert record.status == JobStatus.PENDING.value
-        assert record.input_path == str(job.input_path)
+        assert record.input_key == job.input_key
 
     engine.dispose()
 
@@ -62,7 +61,7 @@ def test_get_job_returns_saved_job() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     Base.metadata.create_all(engine)
     store = DatabaseJobStore(engine)
-    job = Job(input_path=Path("storage/uploads/input.png"))
+    job = Job(input_key="uploads/input.png")
 
     store.add_job(job)
 
@@ -71,8 +70,8 @@ def test_get_job_returns_saved_job() -> None:
     assert saved is not None
     assert saved.id == job.id
     assert saved.status == job.status
-    assert saved.input_path == job.input_path
-    assert saved.output_path == job.output_path
+    assert saved.input_key == job.input_key
+    assert saved.output_key == job.output_key
     assert saved.error == job.error
 
     engine.dispose()
@@ -93,7 +92,7 @@ def test_update_job_persists_new_state() -> None:
     Base.metadata.create_all(engine)
     store = DatabaseJobStore(engine)
 
-    original = Job(input_path=Path("storage/uploads/input.png"))
+    original = Job(input_key="uploads/input.png")
     store.add_job(original)
 
     updated = replace(original)
@@ -118,7 +117,7 @@ def test_update_job_for_unpersisted_job_raises_key_error_with_uuid() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     Base.metadata.create_all(engine)
     store = DatabaseJobStore(engine)
-    job = Job(input_path=Path("storage/uploads/input.png"))
+    job = Job(input_key="uploads/input.png")
 
     with pytest.raises(KeyError) as exc_info:
         store.update_job(job)
@@ -135,7 +134,7 @@ def test_orm_status_constraint_accepts_every_job_status(status: JobStatus) -> No
     engine = create_engine("sqlite+pysqlite:///:memory:")
     Base.metadata.create_all(engine)
     store = DatabaseJobStore(engine)
-    job = Job(input_path=Path("storage/uploads/input.png"), status=status)
+    job = Job(input_key="uploads/input.png", status=status)
 
     store.add_job(job)
 

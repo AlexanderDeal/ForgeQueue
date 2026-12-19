@@ -34,7 +34,7 @@ services:
       FORGEQUEUE_DB_PORT: "5432"
       FORGEQUEUE_DB_NAME: forgequeue_dev
       FORGEQUEUE_REDIS_URL: redis://redis:6379/0
-      FORGEQUEUE_RESULT_DIR: /app/storage/results
+      FORGEQUEUE_MEDIA_ROOT: /app/storage
     depends_on:
       postgres:
         condition: service_healthy

@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from app.api_models import JobResponse
@@ -13,8 +12,8 @@ def test_job_converts_to_job_response_with_json_compatible_dump() -> None:
         id=job_id,
         status=JobStatus.PENDING,
         created_at=created_at,
-        input_path=Path("/var/lib/forgequeue/input.txt"),
-        output_path=None,
+        input_key="uploads/input.png",
+        output_key=None,
         error=None,
     )
 
@@ -31,6 +30,6 @@ def test_job_converts_to_job_response_with_json_compatible_dump() -> None:
     assert dumped["id"] == str(job_id)
     assert dumped["status"] == JobStatus.PENDING.value
     assert dumped["created_at"] == created_at.isoformat().replace("+00:00", "Z")
-    assert "input_path" not in dumped
-    assert "output_path" not in dumped
+    assert "input_key" not in dumped
+    assert "output_key" not in dumped
     assert dumped["error"] is None

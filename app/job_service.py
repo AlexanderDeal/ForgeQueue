@@ -23,8 +23,8 @@ class JobService:
     def __init__(self, job_store: JobStoreProtocol) -> None:
         self._store = job_store
 
-    def create_job(self, input_path: Path) -> Job:
-        job = Job(input_path=input_path)
+    def create_job(self, input_key: str) -> Job:
+        job = Job(input_key=input_key)
         self._store.add_job(job)
         return job
 
@@ -117,14 +117,26 @@ class JobService:
         self._store.update_job(job)
         return job
 
-    def process_job(self, job_id: UUID, output_path: Path, max_size: tuple[int, int]) -> Job:
+    def process_job(
+        self,
+        job_id: UUID,
+        media_root: Path,
+        output_key: str,
+        max_size: tuple[int, int],
+    ) -> Job:
         job = self.get_job(job_id)
         job.transition_to(new_status=JobStatus.PROCESSING)
         self._store.update_job(job)
 
         try:
-            create_thumbnail(input_path=job.input_path, output_path=output_path, max_size=max_size)
-            job.output_path = output_path
+            output_path = media_root / output_key
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            create_thumbnail(
+                input_path=media_root / job.input_key,
+                output_path=output_path,
+                max_size=max_size,
+            )
+            job.output_key = output_key
             # The error describes the latest failure, which a success
             # supersedes; every failure is still in the attempt history.
             job.error = None

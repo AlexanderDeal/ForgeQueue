@@ -33,9 +33,11 @@ THUMBNAIL_SIZE = (200, 200)
 ERROR_PAUSE_SECONDS = 1
 
 
-def output_path_for(input_path: Path, job_id: object, result_dir: Path) -> Path:
-    suffix = ".jpg" if input_path.suffix.lower() in {".jpg", ".jpeg"} else ".png"
-    return result_dir / f"{job_id}{suffix}"
+def output_key_for(input_key: str, job_id: object) -> str:
+    # One fixed key per job, so a retry overwrites the same result instead
+    # of leaving copies behind.
+    suffix = ".jpg" if input_key.lower().endswith((".jpg", ".jpeg")) else ".png"
+    return f"results/{job_id}{suffix}"
 
 
 def retry_delay_seconds(attempt: int) -> int:
@@ -47,7 +49,7 @@ def handle_message(
     service: JobService,
     queue: JobQueueProtocol,
     max_attempts: int,
-    result_dir: Path,
+    media_root: Path,
     worker_name: str,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -118,9 +120,8 @@ def handle_message(
     attempt = service.start_attempt(job.id, worker_name)
 
     try:
-        output_path = output_path_for(job.input_path, job.id, result_dir)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        service.process_job(job.id, output_path, THUMBNAIL_SIZE)
+        output_key = output_key_for(job.input_key, job.id)
+        service.process_job(job.id, media_root, output_key, THUMBNAIL_SIZE)
     except Exception as exc:
         logger.exception(
             "job_failed job_id=%s attempt=%s attempt_number=%s",
@@ -270,11 +271,11 @@ def run_worker() -> None:
     service = JobService(DatabaseJobStore(engine))
     consumer = os.getenv("FORGEQUEUE_WORKER_NAME", socket.gethostname())
     max_attempts = int(os.getenv("FORGEQUEUE_MAX_ATTEMPTS", "3"))
-    result_dir = Path(os.getenv("FORGEQUEUE_RESULT_DIR", "storage/results"))
+    media_root = Path(os.getenv("FORGEQUEUE_MEDIA_ROOT", "storage"))
     stopping = False
 
     def handle(message: QueueMessage) -> None:
-        handle_message(message, service, queue, max_attempts, result_dir, consumer)
+        handle_message(message, service, queue, max_attempts, media_root, consumer)
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal stopping

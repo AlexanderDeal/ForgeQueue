@@ -30,8 +30,8 @@ class JobRecord(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
-    input_path: Mapped[str] = mapped_column(Text, nullable=False)
-    output_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_key: Mapped[str] = mapped_column(Text, nullable=False)
+    output_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

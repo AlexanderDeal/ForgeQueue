@@ -44,7 +44,7 @@ def store(request: pytest.FixtureRequest) -> Iterator[JobStoreProtocol]:
 
 
 def saved_job(store: JobStoreProtocol) -> Job:
-    job = Job(input_path=Path("storage/uploads/input.png"))
+    job = Job(input_key="uploads/input.png")
     store.add_job(job)
     return job
 

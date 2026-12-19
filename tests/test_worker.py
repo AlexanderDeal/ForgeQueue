@@ -38,15 +38,20 @@ def sleep() -> RecordingSleep:
     return RecordingSleep()
 
 
-def queued_job(service: JobService, input_path: Path) -> Job:
-    job = service.create_job(input_path)
+def queued_job(service: JobService, input_key: str) -> Job:
+    job = service.create_job(input_key)
     return service.queue_job(job.id)
 
 
-def valid_image(tmp_path: Path) -> Path:
-    path = tmp_path / "input.png"
+def save_image(media_root: Path, key: str) -> None:
+    path = media_root / key
+    path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (400, 300), color="green").save(path)
-    return path
+
+
+def valid_image(tmp_path: Path) -> str:
+    save_image(tmp_path, "uploads/input.png")
+    return "uploads/input.png"
 
 
 def handle(
@@ -61,7 +66,7 @@ def handle(
         service,
         queue,
         max_attempts=MAX_ATTEMPTS,
-        result_dir=tmp_path / "results",
+        media_root=tmp_path,
         worker_name=WORKER_NAME,
         sleep=sleep,
     )
@@ -89,7 +94,7 @@ def test_successful_attempt_is_recorded(
 def test_every_failed_attempt_is_recorded_with_its_error(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
-    job = queued_job(service, tmp_path / "missing.png")
+    job = queued_job(service, "uploads/missing.png")
     queue.enqueue(job.id)
 
     while (message := queue.dequeue("worker-1")) is not None:
@@ -190,8 +195,8 @@ def test_successful_job_is_completed_and_acknowledged(
 
     job = service.get_job(job.id)
     assert job.status is JobStatus.COMPLETED
-    assert job.output_path == tmp_path / "results" / f"{job.id}.png"
-    with Image.open(job.output_path) as thumbnail:
+    assert job.output_key == f"results/{job.id}.png"
+    with Image.open(tmp_path / job.output_key) as thumbnail:
         assert thumbnail.size == (200, 150)
     assert queue.acknowledged == ["m-1"]
     assert queue.messages == []
@@ -229,7 +234,7 @@ def test_reclaimed_job_left_processing_by_crashed_worker_is_completed(
 def test_failure_before_final_attempt_requeues_with_backoff(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
-    job = queued_job(service, tmp_path / "missing.png")
+    job = queued_job(service, "uploads/missing.png")
 
     handle(QueueMessage("m-1", job.id, attempt=1), service, queue, tmp_path, sleep)
 
@@ -244,7 +249,7 @@ def test_failure_before_final_attempt_requeues_with_backoff(
 def test_failure_on_final_attempt_dead_letters_job(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
-    job = queued_job(service, tmp_path / "missing.png")
+    job = queued_job(service, "uploads/missing.png")
     final_attempt = MAX_ATTEMPTS - 1
 
     handle(
@@ -275,7 +280,7 @@ def test_failure_on_final_attempt_dead_letters_job(
 def test_persistently_failing_job_is_attempted_max_attempts_times(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
-    job = queued_job(service, tmp_path / "missing.png")
+    job = queued_job(service, "uploads/missing.png")
     queue.enqueue(job.id)
 
     handled = 0
@@ -309,18 +314,24 @@ def test_message_for_unknown_job_is_dead_lettered_without_retrying(
     assert sleep.calls == []
 
 
-def unwritable_result_dir(tmp_path: Path) -> Path:
-    # A regular file where the result directory should be makes mkdir fail
-    # before the job reaches PROCESSING, like a misconfigured volume would.
-    (tmp_path / "results").write_text("not a directory")
-    return tmp_path
+def fail_before_processing(service: JobService, monkeypatch: pytest.MonkeyPatch) -> None:
+    # process_job raises before moving the job to PROCESSING, as a storage
+    # outage would, so the worker itself must mark the job FAILED.
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise OSError("media storage unavailable")
+
+    monkeypatch.setattr(service, "process_job", unavailable)
 
 
 def test_failure_before_processing_starts_is_retried(
-    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+    service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     job = queued_job(service, valid_image(tmp_path))
-    unwritable_result_dir(tmp_path)
+    fail_before_processing(service, monkeypatch)
 
     handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
 
@@ -330,10 +341,14 @@ def test_failure_before_processing_starts_is_retried(
 
 
 def test_failure_before_processing_starts_on_final_attempt_dead_letters_job(
-    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+    service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     job = queued_job(service, valid_image(tmp_path))
-    unwritable_result_dir(tmp_path)
+    fail_before_processing(service, monkeypatch)
 
     handle(
         QueueMessage("m-1", job.id, attempt=MAX_ATTEMPTS - 1),
@@ -542,7 +557,7 @@ def test_dead_letter_interrupted_after_database_update_completes_on_reclaim(
     service: JobService, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
     queue = FailingDeadLetterQueue()
-    job = queued_job(service, tmp_path / "missing.png")
+    job = queued_job(service, "uploads/missing.png")
     queue.enqueue(job.id, attempt=MAX_ATTEMPTS - 1)
     message = queue.dequeue("worker-1")
     assert message is not None
@@ -569,13 +584,12 @@ def test_dead_letter_interrupted_after_database_update_completes_on_reclaim(
 def test_job_that_fails_then_succeeds_reports_no_error(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
-    input_path = tmp_path / "late.png"
-    job = queued_job(service, input_path)
+    job = queued_job(service, "uploads/late.png")
     queue.enqueue(job.id)
     handle(queue.dequeue("worker-1"), service, queue, tmp_path, sleep)
     assert service.get_job(job.id).error
 
-    Image.new("RGB", (400, 300), color="green").save(input_path)
+    save_image(tmp_path, "uploads/late.png")
     handle(queue.dequeue("worker-1"), service, queue, tmp_path, sleep)
 
     job = service.get_job(job.id)

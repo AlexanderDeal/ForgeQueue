@@ -8,15 +8,14 @@ from app.models import InvalidJobTransitionError, Job, JobStatus
 
 
 class TestJob:
-    def test_job_initialization(self, tmp_path: Path) -> None:
-        path = tmp_path / 'image.png'
-        job = Job(path)
+    def test_job_initialization(self) -> None:
+        job = Job("uploads/image.png")
         assert isinstance(job.id, UUID)
         assert job.status == JobStatus.PENDING
         assert job.created_at is not None
         assert job.updated_at is not None
-        assert job.input_path is not None
-        assert job.output_path is None
+        assert job.input_key == "uploads/image.png"
+        assert job.output_key is None
         assert job.error is None
         assert job.created_at.tzinfo is timezone.utc
         assert job.updated_at.tzinfo is timezone.utc

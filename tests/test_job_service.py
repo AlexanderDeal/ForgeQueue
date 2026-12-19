@@ -9,15 +9,20 @@ from app.job_store import JobStore
 from app.models import AttemptOutcome, InvalidJobTransitionError, JobStatus
 
 
+def save_image(media_root: Path, key: str, size: tuple[int, int] = (400, 400)) -> None:
+    path = media_root / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color="blue").save(path)
+
+
 class TestJobService:
-    def test_create_job(self, tmp_path: Path) -> None:
+    def test_create_job(self) -> None:
         store = JobStore()
-        input_path = tmp_path / "input.png"
         job_service = JobService(store)
-        job = job_service.create_job(input_path)
+        job = job_service.create_job("uploads/input.png")
         assert store.get(job.id) is job
         assert job.status is JobStatus.PENDING
-        assert input_path == job.input_path
+        assert job.input_key == "uploads/input.png"
         assert job_service.get_job(job.id) is job
 
     def test_unknown_job_id(self) -> None:
@@ -28,52 +33,54 @@ class TestJobService:
 
     def test_process_job_creates_resized_output(self, tmp_path: Path) -> None:
         store = JobStore()
-        input_path = tmp_path / "input.png"
-        Image.new("RGB", (400, 400), color="blue").save(input_path)
+        save_image(tmp_path, "uploads/input.png")
         job_service = JobService(store)
-        job = job_service.create_job(input_path)
-        output_path = tmp_path / f"{job.id}.png"
-        processed_job = job_service.process_job(job.id, output_path, (200, 200))
+        job = job_service.create_job("uploads/input.png")
+        output_key = f"results/{job.id}.png"
+        processed_job = job_service.process_job(job.id, tmp_path, output_key, (200, 200))
         assert job is processed_job
         assert processed_job.status is JobStatus.COMPLETED
-        assert processed_job.output_path == output_path
-        assert processed_job.output_path.exists()
-        with Image.open(processed_job.output_path) as output_image:
+        assert processed_job.output_key == output_key
+        with Image.open(tmp_path / output_key) as output_image:
             assert output_image.size == (200, 200)
         assert processed_job.updated_at >= processed_job.created_at
 
     def test_process_job_records_failure(self, tmp_path: Path) -> None:
         store = JobStore()
         job_service = JobService(store)
-        job = job_service.create_job(tmp_path / "nonexistent" / "input.png")
-        output_path = tmp_path / f"{job.id}.png"
+        job = job_service.create_job("uploads/missing.png")
         with pytest.raises(FileNotFoundError):
-            job_service.process_job(job_id=job.id, output_path=output_path, max_size=(200, 200))
+            job_service.process_job(
+                job_id=job.id,
+                media_root=tmp_path,
+                output_key=f"results/{job.id}.png",
+                max_size=(200, 200),
+            )
 
         assert job.status is JobStatus.FAILED
         assert job.error
-        assert job.output_path is None
+        assert job.output_key is None
         assert job.updated_at >= job.created_at
 
     def test_process_completed_job_rejects_transition_without_overwriting_output(
         self, tmp_path: Path
     ) -> None:
         store = JobStore()
-        input_path = tmp_path / "input.png"
-        Image.new("RGB", (400, 400), color="blue").save(input_path)
+        save_image(tmp_path, "uploads/input.png")
         job_service = JobService(store)
-        job = job_service.create_job(input_path)
-        output_path = tmp_path / f"{job.id}.png"
-        job_service.process_job(job.id, output_path, (200, 200))
+        job = job_service.create_job("uploads/input.png")
+        output_key = f"results/{job.id}.png"
+        output_path = tmp_path / output_key
+        job_service.process_job(job.id, tmp_path, output_key, (200, 200))
         original_output = output_path.read_bytes()
 
         with pytest.raises(InvalidJobTransitionError) as exc_info:
-            job_service.process_job(job.id, output_path, (100, 100))
+            job_service.process_job(job.id, tmp_path, output_key, (100, 100))
 
         assert exc_info.value.current_status is JobStatus.COMPLETED
         assert exc_info.value.requested_status is JobStatus.PROCESSING
         assert job.status is JobStatus.COMPLETED
-        assert job.output_path == output_path
+        assert job.output_key == output_key
         assert output_path.read_bytes() == original_output
 
 @pytest.mark.parametrize(
@@ -168,15 +175,14 @@ def test_abandon_open_attempts_through_service(tmp_path: Path) -> None:
 
 def test_successful_retry_clears_previous_error(tmp_path: Path) -> None:
     service = JobService(JobStore())
-    input_path = tmp_path / "input.png"
-    job = service.queue_job(service.create_job(input_path).id)
+    job = service.queue_job(service.create_job("uploads/input.png").id)
     with pytest.raises(FileNotFoundError):
-        service.process_job(job.id, tmp_path / "out.png", (200, 200))
+        service.process_job(job.id, tmp_path, "results/out.png", (200, 200))
     assert service.get_job(job.id).error
 
-    Image.new("RGB", (400, 400), color="blue").save(input_path)
+    save_image(tmp_path, "uploads/input.png")
     service.reset_to_queued(job.id)
-    completed = service.process_job(job.id, tmp_path / "out.png", (200, 200))
+    completed = service.process_job(job.id, tmp_path, "results/out.png", (200, 200))
 
     assert completed.status is JobStatus.COMPLETED
     assert completed.error is None

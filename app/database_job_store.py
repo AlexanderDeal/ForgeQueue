@@ -1,5 +1,4 @@
 from datetime import datetime
-from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import Engine, func, select, update
@@ -14,8 +13,8 @@ def job_to_record(job: Job) -> JobRecord:
     return JobRecord(
         id=job.id,
         status=job.status.value,
-        input_path=str(job.input_path),
-        output_path=str(job.output_path) if job.output_path is not None else None,
+        input_key=job.input_key,
+        output_key=job.output_key,
         error=job.error,
         created_at=job.created_at,
         updated_at=job.updated_at,
@@ -26,8 +25,8 @@ def record_to_job(record: JobRecord) -> Job:
     return Job(
         id=record.id,
         status=JobStatus(record.status),
-        input_path=Path(record.input_path),
-        output_path=Path(record.output_path) if record.output_path is not None else None,
+        input_key=record.input_key,
+        output_key=record.output_key,
         error=record.error,
         created_at=record.created_at,
         updated_at=record.updated_at,
@@ -90,8 +89,8 @@ class DatabaseJobStore:
                     raise KeyError(job.id)
 
                 existing.status = record.status
-                existing.input_path = record.input_path
-                existing.output_path = record.output_path
+                existing.input_key = record.input_key
+                existing.output_key = record.output_key
                 existing.error = record.error
                 existing.created_at = record.created_at
                 existing.updated_at = record.updated_at

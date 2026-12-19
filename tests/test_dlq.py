@@ -53,8 +53,8 @@ def dead_lettered_job(
     service: JobService, queue: InMemoryJobQueue, tmp_path: Path
 ) -> tuple[Job, str]:
     """Dead-letter a job through the real worker path: its input is missing."""
-    input_path = tmp_path / f"{uuid4()}.png"
-    job = service.queue_job(service.create_job(input_path).id)
+    input_key = f"uploads/{uuid4()}.png"
+    job = service.queue_job(service.create_job(input_key).id)
     queue.enqueue(job.id, attempt=MAX_ATTEMPTS - 1)
     message = queue.dequeue("worker-1")
     assert message is not None
@@ -63,7 +63,7 @@ def dead_lettered_job(
         service,
         queue,
         max_attempts=MAX_ATTEMPTS,
-        result_dir=tmp_path / "results",
+        media_root=tmp_path,
         worker_name="worker-1",
         sleep=lambda seconds: None,
     )
@@ -166,13 +166,15 @@ def test_replayed_job_completes_once_its_cause_is_fixed(
     cli: Cli, service: JobService, queue: InMemoryJobQueue, tmp_path: Path
 ) -> None:
     job, dead_letter_id = dead_lettered_job(service, queue, tmp_path)
-    Image.new("RGB", (400, 300), color="green").save(job.input_path)
+    input_path = tmp_path / job.input_key
+    input_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 300), color="green").save(input_path)
 
     cli("replay", dead_letter_id)
     message = queue.dequeue("worker-1")
     assert message is not None
     handle_message(
-        message, service, queue, MAX_ATTEMPTS, tmp_path / "results", "worker-1"
+        message, service, queue, MAX_ATTEMPTS, tmp_path, "worker-1"
     )
 
     assert service.get_job(job.id).status is JobStatus.COMPLETED

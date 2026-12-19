@@ -1,7 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from pathlib import Path
 from uuid import UUID, uuid4
 
 
@@ -19,12 +18,14 @@ class JobStatus(Enum):
     
 @dataclass
 class Job:
-    input_path: Path
+    # Media keys such as "uploads/<uuid>.png", not filesystem paths; see
+    # app.media_storage.
+    input_key: str
     id: UUID = field(default_factory=uuid4)
     status: JobStatus = JobStatus.PENDING
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    output_path: Path | None = None
+    output_key: str | None = None
     error: str | None = None
 
     def transition_to(self, new_status: JobStatus) -> None:
