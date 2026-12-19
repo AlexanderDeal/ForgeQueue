@@ -1,3 +1,4 @@
+import tempfile
 from pathlib import Path
 from uuid import uuid4
 
@@ -6,6 +7,7 @@ from PIL import Image
 
 from app.job_service import JobNotFoundError, JobService
 from app.job_store import JobStore
+from app.media_storage import LocalMediaStorage, MediaNotFoundError
 from app.models import AttemptOutcome, InvalidJobTransitionError, JobStatus
 
 
@@ -37,7 +39,7 @@ class TestJobService:
         job_service = JobService(store)
         job = job_service.create_job("uploads/input.png")
         output_key = f"results/{job.id}.png"
-        processed_job = job_service.process_job(job.id, tmp_path, output_key, (200, 200))
+        processed_job = job_service.process_job(job.id, LocalMediaStorage(tmp_path), output_key, (200, 200))
         assert job is processed_job
         assert processed_job.status is JobStatus.COMPLETED
         assert processed_job.output_key == output_key
@@ -49,10 +51,10 @@ class TestJobService:
         store = JobStore()
         job_service = JobService(store)
         job = job_service.create_job("uploads/missing.png")
-        with pytest.raises(FileNotFoundError):
+        with pytest.raises(MediaNotFoundError):
             job_service.process_job(
                 job_id=job.id,
-                media_root=tmp_path,
+                storage=LocalMediaStorage(tmp_path),
                 output_key=f"results/{job.id}.png",
                 max_size=(200, 200),
             )
@@ -71,11 +73,11 @@ class TestJobService:
         job = job_service.create_job("uploads/input.png")
         output_key = f"results/{job.id}.png"
         output_path = tmp_path / output_key
-        job_service.process_job(job.id, tmp_path, output_key, (200, 200))
+        job_service.process_job(job.id, LocalMediaStorage(tmp_path), output_key, (200, 200))
         original_output = output_path.read_bytes()
 
         with pytest.raises(InvalidJobTransitionError) as exc_info:
-            job_service.process_job(job.id, tmp_path, output_key, (100, 100))
+            job_service.process_job(job.id, LocalMediaStorage(tmp_path), output_key, (100, 100))
 
         assert exc_info.value.current_status is JobStatus.COMPLETED
         assert exc_info.value.requested_status is JobStatus.PROCESSING
@@ -176,13 +178,55 @@ def test_abandon_open_attempts_through_service(tmp_path: Path) -> None:
 def test_successful_retry_clears_previous_error(tmp_path: Path) -> None:
     service = JobService(JobStore())
     job = service.queue_job(service.create_job("uploads/input.png").id)
-    with pytest.raises(FileNotFoundError):
-        service.process_job(job.id, tmp_path, "results/out.png", (200, 200))
+    with pytest.raises(MediaNotFoundError):
+        service.process_job(job.id, LocalMediaStorage(tmp_path), "results/out.png", (200, 200))
     assert service.get_job(job.id).error
 
     save_image(tmp_path, "uploads/input.png")
     service.reset_to_queued(job.id)
-    completed = service.process_job(job.id, tmp_path, "results/out.png", (200, 200))
+    completed = service.process_job(job.id, LocalMediaStorage(tmp_path), "results/out.png", (200, 200))
 
     assert completed.status is JobStatus.COMPLETED
     assert completed.error is None
+
+
+class UnreachableUploads(LocalMediaStorage):
+    def upload_file(self, source: Path, key: str, content_type: str) -> None:
+        raise OSError("bucket unreachable")
+
+
+def test_failed_result_upload_leaves_job_failed_without_output(tmp_path: Path) -> None:
+    # The result is uploaded before the job is marked COMPLETED, so a
+    # COMPLETED job always has its thumbnail in storage.
+    service = JobService(JobStore())
+    save_image(tmp_path, "uploads/input.png")
+    job = service.create_job("uploads/input.png")
+
+    with pytest.raises(OSError, match="bucket unreachable"):
+        service.process_job(job.id, UnreachableUploads(tmp_path), "results/out.png", (200, 200))
+
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.FAILED
+    assert job.output_key is None
+    assert "bucket unreachable" in (job.error or "")
+
+
+@pytest.mark.parametrize("input_exists", [True, False], ids=["success", "failure"])
+def test_process_job_leaves_no_temporary_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_exists: bool
+) -> None:
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(work_dir))
+    service = JobService(JobStore())
+    if input_exists:
+        save_image(tmp_path / "media", "uploads/input.png")
+    job = service.create_job("uploads/input.png")
+    storage = LocalMediaStorage(tmp_path / "media")
+
+    try:
+        service.process_job(job.id, storage, "results/out.png", (200, 200))
+    except MediaNotFoundError:
+        assert not input_exists
+
+    assert list(work_dir.iterdir()) == []

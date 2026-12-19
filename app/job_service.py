@@ -1,9 +1,11 @@
+import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from app.image_processor import create_thumbnail
 from app.job_store import JobStoreProtocol
+from app.media_storage import MediaStorage, content_type_for
 from app.models import (
     AttemptOutcome,
     InvalidJobTransitionError,
@@ -120,22 +122,33 @@ class JobService:
     def process_job(
         self,
         job_id: UUID,
-        media_root: Path,
+        storage: MediaStorage,
         output_key: str,
         max_size: tuple[int, int],
     ) -> Job:
+        """Download the input, make the thumbnail, and upload the result.
+
+        Each attempt works in its own temporary directory, removed afterwards
+        whether or not it succeeds. The result is uploaded before the job is
+        marked COMPLETED, so a COMPLETED job always has its thumbnail in
+        storage; a crash in between leaves at most an orphaned object, which
+        the retry overwrites because the result key is fixed per job.
+        """
         job = self.get_job(job_id)
         job.transition_to(new_status=JobStatus.PROCESSING)
         self._store.update_job(job)
 
         try:
-            output_path = media_root / output_key
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            create_thumbnail(
-                input_path=media_root / job.input_key,
-                output_path=output_path,
-                max_size=max_size,
-            )
+            with tempfile.TemporaryDirectory(prefix="forgequeue-") as work_dir:
+                work = Path(work_dir)
+                # Pillow picks the output format from the file extension.
+                input_path = work / f"input{PurePosixPath(job.input_key).suffix}"
+                output_path = work / f"output{PurePosixPath(output_key).suffix}"
+                storage.download_file(job.input_key, input_path)
+                create_thumbnail(
+                    input_path=input_path, output_path=output_path, max_size=max_size
+                )
+                storage.upload_file(output_path, output_key, content_type_for(output_key))
             job.output_key = output_key
             # The error describes the latest failure, which a success
             # supersedes; every failure is still in the attempt history.

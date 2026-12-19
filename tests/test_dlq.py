@@ -11,6 +11,7 @@ from app.dlq import run
 from app.job_queue import InMemoryJobQueue
 from app.job_service import JobService
 from app.job_store import JobStore
+from app.media_storage import LocalMediaStorage
 from app.models import InvalidJobTransitionError, Job, JobStatus
 from app.worker import handle_message
 
@@ -63,7 +64,7 @@ def dead_lettered_job(
         service,
         queue,
         max_attempts=MAX_ATTEMPTS,
-        media_root=tmp_path,
+        storage=LocalMediaStorage(tmp_path),
         worker_name="worker-1",
         sleep=lambda seconds: None,
     )
@@ -135,7 +136,7 @@ def test_show_displays_entry_job_status_and_attempt_history(
     assert "DEAD_LETTERED" in output
     assert "worker-1" in output
     assert "FAILED" in output
-    assert "No such file or directory" in output
+    assert "Media not found" in output
     assert '"attempt": "2"' in output
 
 
@@ -174,7 +175,7 @@ def test_replayed_job_completes_once_its_cause_is_fixed(
     message = queue.dequeue("worker-1")
     assert message is not None
     handle_message(
-        message, service, queue, MAX_ATTEMPTS, tmp_path, "worker-1"
+        message, service, queue, MAX_ATTEMPTS, LocalMediaStorage(tmp_path), "worker-1"
     )
 
     assert service.get_job(job.id).status is JobStatus.COMPLETED

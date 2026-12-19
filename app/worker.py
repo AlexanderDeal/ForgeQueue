@@ -18,6 +18,7 @@ from app.job_queue import (
 )
 from app.job_service import JobNotFoundError, JobService
 from app.job_store import ABANDONED_ATTEMPT_ERROR
+from app.media_storage import LocalMediaStorage, MediaStorage
 from app.models import AttemptOutcome, JobAttempt, JobStatus
 from app.redis_client import create_redis_client
 
@@ -49,7 +50,7 @@ def handle_message(
     service: JobService,
     queue: JobQueueProtocol,
     max_attempts: int,
-    media_root: Path,
+    storage: MediaStorage,
     worker_name: str,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -121,7 +122,7 @@ def handle_message(
 
     try:
         output_key = output_key_for(job.input_key, job.id)
-        service.process_job(job.id, media_root, output_key, THUMBNAIL_SIZE)
+        service.process_job(job.id, storage, output_key, THUMBNAIL_SIZE)
     except Exception as exc:
         logger.exception(
             "job_failed job_id=%s attempt=%s attempt_number=%s",
@@ -271,11 +272,11 @@ def run_worker() -> None:
     service = JobService(DatabaseJobStore(engine))
     consumer = os.getenv("FORGEQUEUE_WORKER_NAME", socket.gethostname())
     max_attempts = int(os.getenv("FORGEQUEUE_MAX_ATTEMPTS", "3"))
-    media_root = Path(os.getenv("FORGEQUEUE_MEDIA_ROOT", "storage"))
+    storage = LocalMediaStorage(Path(os.getenv("FORGEQUEUE_MEDIA_ROOT", "storage")))
     stopping = False
 
     def handle(message: QueueMessage) -> None:
-        handle_message(message, service, queue, max_attempts, media_root, consumer)
+        handle_message(message, service, queue, max_attempts, storage, consumer)
 
     def request_stop(signum: int, frame: object) -> None:
         nonlocal stopping

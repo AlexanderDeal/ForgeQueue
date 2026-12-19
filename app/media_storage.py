@@ -30,6 +30,18 @@ PRESIGNED_URL_SECONDS = 300
 _S3_NOT_FOUND_CODES = {"404", "NoSuchKey"}
 
 
+_CONTENT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+
+
+def content_type_for(key: str) -> str:
+    """Content type to store with a media object, from its key's extension."""
+    suffix = key[key.rfind("."):].lower() if "." in key else ""
+    try:
+        return _CONTENT_TYPES[suffix]
+    except KeyError:
+        raise ValueError(f"No content type known for media key: {key!r}") from None
+
+
 class MediaNotFoundError(Exception):
     def __init__(self, key: str) -> None:
         super().__init__(f"Media not found: {key}")

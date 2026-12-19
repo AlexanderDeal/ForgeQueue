@@ -10,6 +10,7 @@ from app.media_storage import (
     MediaStorage,
     RemoteLocation,
     S3MediaStorage,
+    content_type_for,
 )
 from tests.conftest import MEDIA_BUCKET as BUCKET
 from tests.conftest import MEDIA_REGION as REGION
@@ -140,3 +141,17 @@ def test_s3_locate_accepts_a_custom_expiry(s3_storage: S3MediaStorage) -> None:
 
     assert isinstance(location, RemoteLocation)
     assert parse_qs(urlsplit(location.url).query)["X-Amz-Expires"] == ["60"]
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [("results/a.png", "image/png"), ("results/a.jpg", "image/jpeg"), ("results/a.JPEG", "image/jpeg")],
+)
+def test_content_type_comes_from_the_key_extension(key: str, expected: str) -> None:
+    assert content_type_for(key) == expected
+
+
+@pytest.mark.parametrize("key", ["results/a.gif", "results/noextension"])
+def test_unknown_extension_has_no_content_type(key: str) -> None:
+    with pytest.raises(ValueError):
+        content_type_for(key)

@@ -1,3 +1,4 @@
+import io
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -8,8 +9,10 @@ from app.dead_letter import DeadLetter, DeadLetterReason
 from app.job_queue import InMemoryJobQueue, MalformedMessageError, QueueMessage
 from app.job_service import JobService
 from app.job_store import ABANDONED_ATTEMPT_ERROR, JobStore
+from app.media_storage import LocalMediaStorage, S3MediaStorage
 from app.models import AttemptOutcome, Job, JobStatus
 from app.worker import PollOutcome, handle_message, poll_once, retry_delay_seconds
+from tests.conftest import MEDIA_BUCKET
 
 MAX_ATTEMPTS = 3
 WORKER_NAME = "worker-test"
@@ -66,7 +69,7 @@ def handle(
         service,
         queue,
         max_attempts=MAX_ATTEMPTS,
-        media_root=tmp_path,
+        storage=LocalMediaStorage(tmp_path),
         worker_name=WORKER_NAME,
         sleep=sleep,
     )
@@ -599,3 +602,77 @@ def test_job_that_fails_then_succeeds_reports_no_error(
         AttemptOutcome.FAILED,
         AttemptOutcome.SUCCEEDED,
     ]
+
+
+def image_bytes(image_format: str) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (400, 300), color="green").save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
+def handle_with_storage(
+    message: QueueMessage,
+    service: JobService,
+    queue: InMemoryJobQueue,
+    storage: S3MediaStorage,
+    sleep: RecordingSleep,
+) -> None:
+    handle_message(
+        message,
+        service,
+        queue,
+        max_attempts=MAX_ATTEMPTS,
+        storage=storage,
+        worker_name=WORKER_NAME,
+        sleep=sleep,
+    )
+
+
+@pytest.mark.parametrize(
+    ("image_format", "input_key", "content_type", "suffix"),
+    [
+        ("PNG", "uploads/in.png", "image/png", ".png"),
+        ("JPEG", "uploads/in.jpg", "image/jpeg", ".jpg"),
+    ],
+)
+def test_job_stored_in_s3_is_processed_into_s3(
+    service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    s3_storage: S3MediaStorage,
+    image_format: str,
+    input_key: str,
+    content_type: str,
+    suffix: str,
+) -> None:
+    s3_storage.put_bytes(input_key, image_bytes(image_format), content_type)
+    job = queued_job(service, input_key)
+
+    handle_with_storage(QueueMessage("m-1", job.id), service, queue, s3_storage, sleep)
+
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.COMPLETED
+    assert job.output_key == f"results/{job.id}{suffix}"
+    stored = s3_storage.client.get_object(Bucket=MEDIA_BUCKET, Key=job.output_key)
+    assert stored["ContentType"] == content_type
+    with Image.open(io.BytesIO(stored["Body"].read())) as thumbnail:
+        assert thumbnail.format == image_format
+        assert thumbnail.size == (200, 150)
+    assert queue.acknowledged == ["m-1"]
+
+
+def test_missing_s3_input_is_recorded_and_retried(
+    service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    s3_storage: S3MediaStorage,
+) -> None:
+    job = queued_job(service, "uploads/missing.png")
+
+    handle_with_storage(QueueMessage("m-1", job.id), service, queue, s3_storage, sleep)
+
+    [attempt] = service.get_attempts(job.id)
+    assert attempt.outcome is AttemptOutcome.FAILED
+    assert attempt.error == "Media not found: uploads/missing.png"
+    assert service.get_job(job.id).status is JobStatus.QUEUED
+    assert [(m.job_id, m.attempt) for m in queue.messages] == [(job.id, 1)]

@@ -249,7 +249,7 @@ def test_completed_png(tmp_path: Path) -> None:
 
     job_service.process_job(
         job_id=job.id,
-        media_root=tmp_path,
+        storage=LocalMediaStorage(tmp_path),
         output_key="results/output.png",
         max_size=(200, 200),
     )
@@ -288,7 +288,7 @@ def test_completed_job_with_missing_result_file(tmp_path: Path) -> None:
     job = job_service.create_job("uploads/input.png")
     job_service.process_job(
         job_id=job.id,
-        media_root=tmp_path,
+        storage=LocalMediaStorage(tmp_path),
         output_key="results/output.png",
         max_size=(200, 200),
     )
