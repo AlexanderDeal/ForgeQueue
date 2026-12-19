@@ -1,0 +1,335 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ForgeQueue demo deployment. One t4g.small instance runs the Docker Compose
+  stack and keeps media in a private S3 bucket, using an instance role rather
+  than stored keys. A single host in the default VPC (no load balancer, NAT
+  gateway or RDS) keeps the cost near 5 USD a month.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      browser -> SG(80, one CIDR) -> EC2 t4g.small [compose: api, 2 workers,
+      postgres, redis] -> S3 media bucket via instance role; admin via SSM only
+    must:
+      - no secrets in template, params or user data; db password made on host
+      - no SSH; access through SSM Session Manager
+      - ingress only port 80 from AllowedHttpCidr, never 0.0.0.0/0
+      - app deploy is a separate SSM step, not user data
+
+Parameters:
+  AllowedHttpCidr:
+    Type: String
+    Description: The only IPv4 range allowed to reach port 80, normally your own public IP as a /32.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/(3[0-2]|[12]\d|\d)$'
+    ConstraintDescription: Must be an IPv4 CIDR such as 203.0.113.7/32.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the instance, normally the default VPC.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      Subnet in VpcId that gives instances a public IPv4 address, such as a
+      default subnet.
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      Amazon Linux 2023 arm64 AMI ID. Look it up from the public SSM parameter
+      /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64.
+
+Resources:
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          uploads + thumbnails; name generated to avoid global clashes; SSE-S3
+          not KMS (free, no key policy); versioning w/ 7d noncurrent expiry =
+          undo for accidental delete/overwrite at tiny cost
+        must:
+          - all public access blocked; results reach browsers only via presigned URLs
+          - Retain; stack delete leaves bucket, teardown empties it by hand
+        mutable: review-required
+        guard-suppressions: >-
+          object lock = WORM, blocks deleting media; access logging needs a
+          2nd bucket, CloudTrail covers mgmt events; ACL rule needs
+          AccessControl, but BucketOwnerEnforced disables ACLs entirely;
+          replication is cross-Region, not allowed in this account
+      guard:
+        SuppressedRules:
+          - S3_BUCKET_DEFAULT_LOCK_ENABLED
+          - S3_BUCKET_LOGGING_ENABLED
+          - S3_BUCKET_NO_PUBLIC_RW_ACL
+          - S3_BUCKET_REPLICATION_ENABLED
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: Project
+          Value: forgequeue
+
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: reject plain-HTTP requests; boto3 and presigned URLs use HTTPS
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt MediaBucket.Arn
+              - !Sub "${MediaBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          creds via IMDS, rotated by AWS; no keys on disk. SSM core policy =
+          Session Manager + Run Command instead of SSH
+    Properties:
+      Description: ForgeQueue instance role for media in S3 and SSM access
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Tags:
+        - Key: Project
+          Value: forgequeue
+
+  MediaAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: managed not inline, per IAM guidance; versioned, visible on its own
+        must:
+          - S3 limited to this bucket; object get/put/delete + ListBucket only
+          - ListBucket needed so a missing key returns 404, not 403
+    Properties:
+      Description: ForgeQueue media objects in its own bucket
+      Roles:
+        - !Ref InstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: MediaObjects
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub "${MediaBucket.Arn}/*"
+          - Sid: MediaListing
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt MediaBucket.Arn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          default VPC + public subnet avoids NAT cost. egress 443 only: dnf,
+          S3, SSM, CFN signal, GitHub, Docker Hub all HTTPS; DNS + NTP use
+          VPC link-local services SGs do not filter
+        must:
+          - ingress never 0.0.0.0/0; app has no auth
+          - no port 22
+        guard-suppressions: >-
+          egress 443 to any address: GitHub, Docker Hub and package mirrors
+          have no fixed ranges; only HTTPS, only outbound
+      guard:
+        SuppressedRules:
+          - EC2_SECURITY_GROUP_EGRESS_OPEN_TO_WORLD_RULE
+    Properties:
+      GroupDescription: ForgeQueue HTTP from one address, HTTPS out
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: Dashboard and API from the allowed address
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedHttpCidr
+      SecurityGroupEgress:
+        - Description: HTTPS to AWS APIs, package repositories and registries
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Project
+          Value: forgequeue
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          holds IMDS + credit settings. hop limit 2 so containers reach IMDS
+          for role creds. CPU credits standard: unlimited could bill surplus
+          credits. user data only installs docker + compose + buildx (pinned,
+          sha256-checked) and signals CFN
+        must:
+          - HttpTokens required (IMDSv2) blocks SSRF credential theft
+          - root volume encrypted
+          - user data holds no secrets; readable via EC2 API
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: t4g.small
+        SecurityGroupIds:
+          - !GetAtt WebSecurityGroup.GroupId
+        CreditSpecification:
+          CpuCredits: standard
+        Monitoring:
+          Enabled: false
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: 20
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${AWS::StackName}-app"
+              - Key: Project
+                Value: forgequeue
+          - ResourceType: volume
+            Tags:
+              - Key: Project
+                Value: forgequeue
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Bootstrap only: Docker, the Compose and Buildx plugins, and a
+            # small swap file. The application is deployed afterwards
+            # through SSM. Nothing secret belongs here.
+            set -euo pipefail
+            signal() {
+              /opt/aws/bin/cfn-signal --exit-code "$1" --stack "${AWS::StackName}" \
+                --resource AppInstance --region "${AWS::Region}" || true
+            }
+            trap 'signal 1' ERR
+
+            dnf install -y docker git aws-cfn-bootstrap
+            systemctl enable --now docker
+
+            plugins=/usr/local/lib/docker/cli-plugins
+            mkdir -p "$plugins"
+            curl -fsSL -o "$plugins/docker-compose" \
+              https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-aarch64
+            curl -fsSL -o "$plugins/docker-buildx" \
+              https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64
+            sha256sum --check --strict - <<'SUMS'
+            e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce  /usr/local/lib/docker/cli-plugins/docker-compose
+            05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8  /usr/local/lib/docker/cli-plugins/docker-buildx
+            SUMS
+            chmod 755 "$plugins/docker-compose" "$plugins/docker-buildx"
+            docker compose version
+            docker buildx version
+
+            # 2 GB of RAM is tight while building the image with Postgres
+            # running; swap trades speed for not being killed.
+            if [ ! -f /swapfile ]; then
+              dd if=/dev/zero of=/swapfile bs=1M count=1024
+              chmod 600 /swapfile
+              mkswap /swapfile
+              swapon /swapfile
+              echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+            fi
+
+            signal 0
+
+  AppInstance:
+    Type: AWS::EC2::Instance
+    # The policy must be attached before the instance reports ready.
+    DependsOn: MediaAccessPolicy
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT15M
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          single host; stack completes only after bootstrap signals success.
+          ImageId is a plain parameter, not an SSM-resolved one, so a later
+          stack update cannot silently pick a new AMI and replace the host
+        must:
+          - replacement destroys postgres data on the root volume
+        mutable: review-required
+        guard-suppressions: >-
+          detailed monitoring off: 1-min metrics cost extra; 5-min basic
+          metrics are enough for a demo
+      guard:
+        SuppressedRules:
+          - EC2_INSTANCE_DETAILED_MONITORING_ENABLED
+    Properties:
+      SubnetId: !Ref SubnetId
+      IamInstanceProfile: !Ref InstanceProfile
+      EbsOptimized: true
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+
+Outputs:
+  InstanceId:
+    Description: Instance to open SSM sessions and run commands on
+    Value: !Ref AppInstance
+  BucketName:
+    Description: Media bucket, passed to deploy/create-env.sh
+    Value: !Ref MediaBucket
+  AppUrl:
+    Description: Dashboard URL, reachable only from AllowedHttpCidr
+    Value: !Sub "http://${AppInstance.PublicDnsName}"
