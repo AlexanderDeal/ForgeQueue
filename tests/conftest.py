@@ -6,11 +6,13 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from moto import mock_aws
 from redis import Redis
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
 
 from app.job_queue import RedisJobQueue
+from app.media_storage import S3MediaStorage, create_s3_client
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,3 +108,30 @@ def redis_queue(redis_client: Redis) -> Iterator[RedisJobQueue]:
     keys = list(redis_client.scan_iter(match=f"{prefix}:*"))
     if keys:
         redis_client.delete(*keys)
+
+
+MEDIA_BUCKET = "forgequeue-media-test"
+MEDIA_REGION = "us-east-2"
+
+
+@pytest.fixture
+def fake_aws_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    # moto intercepts every call, but fake credentials make sure that a bug in
+    # the test setup can never sign a request with the developer's real ones.
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", MEDIA_REGION)
+
+
+@pytest.fixture
+def s3_storage(fake_aws_credentials: None) -> Iterator[S3MediaStorage]:
+    """S3 media storage backed by moto's in-process fake of S3."""
+    with mock_aws():
+        client = create_s3_client(MEDIA_REGION)
+        client.create_bucket(
+            Bucket=MEDIA_BUCKET,
+            CreateBucketConfiguration={"LocationConstraint": MEDIA_REGION},
+        )
+        yield S3MediaStorage(client, MEDIA_BUCKET)

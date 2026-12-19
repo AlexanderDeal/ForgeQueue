@@ -1,9 +1,7 @@
-from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from moto import mock_aws
 
 from app.media_storage import (
     LocalLocation,
@@ -12,32 +10,9 @@ from app.media_storage import (
     MediaStorage,
     RemoteLocation,
     S3MediaStorage,
-    create_s3_client,
 )
-
-BUCKET = "forgequeue-media-test"
-REGION = "us-east-2"
-
-
-@pytest.fixture
-def fake_aws_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    # moto intercepts every call, but fake credentials make sure that a bug in
-    # the test setup can never sign a request with the developer's real ones.
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
-    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
-
-
-@pytest.fixture
-def s3_storage(fake_aws_credentials: None) -> Iterator[S3MediaStorage]:
-    with mock_aws():
-        client = create_s3_client(REGION)
-        client.create_bucket(
-            Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": REGION}
-        )
-        yield S3MediaStorage(client, BUCKET)
+from tests.conftest import MEDIA_BUCKET as BUCKET
+from tests.conftest import MEDIA_REGION as REGION
 
 
 @pytest.fixture
