@@ -6,7 +6,8 @@ infrastructure, and [`compose.prod.yaml`](../compose.prod.yaml) runs the
 application on it. This guide covers cost, setup, deployment, daily
 operations and teardown.
 
-The design was deployed and tested on 2026-12-19 in `us-east-2`.
+The design was deployed and tested on 2026-12-19 in `us-east-2`, then torn
+down the same day to stop the cost. No live copy is running.
 [What was tested](#what-was-tested) separates what was run from what was not.
 
 ## Architecture
@@ -352,14 +353,16 @@ Tested on the real deployment on 2026-12-19, at commit `1e8ec43`:
 | Request from another address (CloudShell) | Timed out |
 | Ports 22, 5432 and 6379 from the allowed address | Timed out |
 | Instance reboot | Health check answered again about 23 seconds after it stopped. Earlier jobs were intact and a new job completed |
+| Stack deletion | Completed in 38 seconds. The bucket was kept, as designed |
+| Bucket deletion | All 14 object versions and the bucket were removed. No instance, disk, address or bucket was left |
 
 Not tested:
 
-- **Setup commands as written here.** The budget and stack were created with
-  the same settings, but not by pasting these exact commands.
+- **Setup and teardown commands as written here.** The same operations were
+  run with the same settings, but through the AWS API rather than by pasting
+  these commands or using the S3 console.
 - **An update to a newer commit.** Only the first deployment was run.
 - **Applying an IP address change.** It was previewed, not executed.
-- **Teardown.** It cannot be tested without deleting the deployment.
 - **Load.** The benchmark figures in the README are from a development
   machine, not from this instance.
 

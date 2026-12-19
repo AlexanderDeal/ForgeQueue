@@ -13,6 +13,11 @@ The project focuses on the systems behind the interface: durable state,
 concurrent workers, retry and crash recovery, database migrations, containerized
 services, automated tests, and repeatable performance measurement.
 
+![Uploading an image to ForgeQueue on AWS: the job goes from pending to completed, then the thumbnail opens from S3](docs/demo.gif)
+
+*Recorded on the AWS EC2 deployment, with the thumbnail served from a private
+S3 bucket. The file picker is cut from the recording.*
+
 ## What it demonstrates
 
 - A typed FastAPI API with file-content validation and a 5 MB upload limit
@@ -317,11 +322,12 @@ bucket and an IAM role. The instance runs `compose.prod.yaml`. It reads and
 writes media with the role's temporary credentials, accepts HTTP from one IP
 address, and is managed through AWS Systems Manager instead of SSH.
 
-This was deployed and tested in `us-east-2` on 2026-12-19. It costs about
-$17.51 per month at on-demand prices, or about $5.25 while the `t4g.small`
-free trial applies. Nothing in this repository creates AWS resources unless
-you run the commands in the [deployment guide](docs/aws-deployment.md), which
-covers cost, setup, operation, teardown, and what was and was not tested.
+This was deployed and tested in `us-east-2` on 2026-12-19, then torn down to
+stop the cost, so there is no live copy. Running it costs about $17.51 per
+month at on-demand prices, or about $5.25 while the `t4g.small` free trial
+applies. Nothing in this repository creates AWS resources unless you run the
+commands in the [deployment guide](docs/aws-deployment.md), which covers cost,
+setup, operation, teardown, and what was and was not tested.
 
 A single instance has no failover and no database backups. A larger deployment
 could move the same image to ECS, with RDS for PostgreSQL and ElastiCache for
