@@ -1,0 +1,82 @@
+# Temporary check of the role in infra/forgequeue-github.yaml. It proves that
+# main can sign in to AWS and that another branch cannot. It deploys nothing,
+# and it is to be deleted once the real deploy job exists.
+name: AWS sign-in check
+
+on:
+  push:
+    branches:
+      - main
+      - "oidc-test/**"
+    paths:
+      - .github/workflows/aws-sign-in.yml
+
+# The only permission: ask GitHub for a signed identity token.
+permissions:
+  id-token: write
+
+jobs:
+  sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      AWS_REGION: us-east-2
+      AWS_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+      AWS_ROLE_SESSION_NAME: sign-in-check-${{ github.run_id }}
+    steps:
+      - name: Try to sign in
+        shell: bash
+        run: |
+          # A missing secret must not look like AWS refusing the branch.
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo "::error::The AWS_DEPLOY_ROLE_ARN secret is not set"
+            exit 1
+          fi
+          # Keep the AWS account number out of the public log.
+          account=$(cut -d: -f5 <<< "$AWS_ROLE_ARN")
+          echo "::add-mask::$account"
+          # Results become annotations, which hold one line and are public.
+          one_line() { tr '\n' ' ' | sed "s/$account/ACCOUNT/g; s/^ *//; s/ *$//"; }
+
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er .value)
+          echo "::add-mask::$token"
+          echo "GitHub says this run is:"
+          jq -rR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/")
+            | . + "=" * ((4 - length % 4) % 4) | @base64d | fromjson | .sub' <<< "$token"
+
+          # The AWS CLI exchanges the token itself when it finds these settings.
+          export AWS_WEB_IDENTITY_TOKEN_FILE="$RUNNER_TEMP/aws-token"
+          (umask 077; printf %s "$token" > "$AWS_WEB_IDENTITY_TOKEN_FILE")
+
+          signed_in=yes
+          identity=$(aws sts get-caller-identity --query Arn --output text 2>&1) || signed_in=no
+          identity=$(one_line <<< "$identity")
+
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            # Only this exact refusal counts. Any other error proves nothing.
+            if [ "$signed_in" = no ] && grep -q "AccessDenied.*AssumeRoleWithWebIdentity" <<< "$identity"; then
+              echo "::notice::PASS: AWS refused this branch"
+              exit 0
+            fi
+            echo "::error::Expected AWS to refuse this branch, but got: $identity"
+            exit 1
+          fi
+
+          if [ "$signed_in" = no ]; then
+            echo "::error::main could not sign in: $identity"
+            exit 1
+          fi
+          echo "::notice::PASS: main signed in as $(cut -d/ -f2 <<< "$identity")"
+
+          # The role must not reach beyond deploying.
+          if buckets=$(aws s3api list-buckets 2>&1) || ! grep -q AccessDenied <<< "$buckets"; then
+            echo "::error::Expected AWS to refuse listing buckets"
+            exit 1
+          fi
+          echo "::notice::PASS: the role cannot list S3 buckets"
+
+          # The deploy job has to recognize a missing stack, so show what AWS says.
+          stack=$(aws cloudformation describe-stacks --stack-name forgequeue \
+            --query 'Stacks[0].StackStatus' --output text 2>&1 || true)
+          echo "::notice::Application stack lookup: $(one_line <<< "$stack")"
