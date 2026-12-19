@@ -13,6 +13,7 @@ filesystem paths, so the same job row works with either backend:
 import os
 import shutil
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -137,7 +138,7 @@ class LocalMediaStorage:
         return LocalLocation(self._path(key))
 
 
-def create_s3_client(region: str) -> Any:
+def create_s3_client(region: str, endpoint_url: str | None = None) -> Any:
     """Create the S3 client used by the API and workers.
 
     Credentials come from boto3's default chain: the EC2 instance role in
@@ -147,16 +148,54 @@ def create_s3_client(region: str) -> Any:
     endpoint (``bucket.s3.us-east-2.amazonaws.com``). Without it, botocore
     signs URLs for the global ``bucket.s3.amazonaws.com``, which can
     redirect for buckets outside us-east-1, and a redirected presigned URL
-    may fail.
+    may fail. An endpoint override, used only for a local S3 fake, needs
+    path-style addressing instead, because the fake answers on one host.
     """
     config = Config(
         region_name=region,
-        s3={"addressing_style": "virtual"},
+        s3={"addressing_style": "path" if endpoint_url else "virtual"},
         retries={"mode": "standard", "max_attempts": 3},
         connect_timeout=5,
         read_timeout=30,
     )
-    return boto3.client("s3", config=config)
+    return boto3.client("s3", config=config, endpoint_url=endpoint_url)
+
+
+class StorageConfigError(ValueError):
+    """The media storage settings are missing or invalid."""
+
+
+def create_media_storage_from_env(environ: Mapping[str, str] = os.environ) -> MediaStorage:
+    """Build the media storage the API and workers share, from settings.
+
+    - ``FORGEQUEUE_STORAGE_BACKEND``: ``local`` (default) or ``s3``.
+    - local: ``FORGEQUEUE_MEDIA_ROOT``, default ``storage``.
+    - s3: ``FORGEQUEUE_S3_BUCKET`` and ``FORGEQUEUE_S3_REGION`` are both
+      required; ``FORGEQUEUE_S3_ENDPOINT_URL`` points at a local S3 fake.
+
+    Called at startup, so a misconfigured process exits immediately rather
+    than failing on the first upload after the deployment looked healthy.
+    """
+    backend = environ.get("FORGEQUEUE_STORAGE_BACKEND", "local").strip().lower()
+    if backend == "local":
+        return LocalMediaStorage(Path(environ.get("FORGEQUEUE_MEDIA_ROOT", "storage")))
+    if backend != "s3":
+        raise StorageConfigError(
+            f"FORGEQUEUE_STORAGE_BACKEND must be 'local' or 's3', not {backend!r}"
+        )
+
+    settings = {
+        name: environ.get(name, "").strip()
+        for name in ("FORGEQUEUE_S3_BUCKET", "FORGEQUEUE_S3_REGION")
+    }
+    missing = [name for name, value in settings.items() if not value]
+    if missing:
+        raise StorageConfigError(
+            f"S3 media storage needs these settings: {', '.join(missing)}"
+        )
+    endpoint_url = environ.get("FORGEQUEUE_S3_ENDPOINT_URL", "").strip() or None
+    client = create_s3_client(settings["FORGEQUEUE_S3_REGION"], endpoint_url)
+    return S3MediaStorage(client, settings["FORGEQUEUE_S3_BUCKET"])
 
 
 class S3MediaStorage:

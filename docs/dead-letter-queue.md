@@ -105,7 +105,7 @@ docker compose exec api python -m app.dlq list
 
 ```text
 ID                 REASON                 JOB                                  ATTEMPTS  DEAD-LETTERED AT         ERROR
-1797635979650-0    max_attempts_exceeded  f1286833-e047-454f-b9c8-544583425aa6        3  2026-12-18 23:19:39 UTC  [Errno 2] No such file or directory: 'storage/uploads/086...
+1797644150121-0    max_attempts_exceeded  2683b800-8226-4c2c-be95-e0516fd43db2        3  2026-12-19 01:35:50 UTC  Media not found: uploads/06404f3d-79f4-4b9a-a191-2a973c25...
 1797635985335-0    job_not_found          b988a831-f339-4ec5-9a8f-e5ebba7faa26        0  2026-12-18 23:19:45 UTC  Job not found: b988a831-f339-4ec5-9a8f-e5ebba7faa26
 1797635989327-0    malformed_message      -                                           0  2026-12-18 23:19:49 UTC  badly formed hexadecimal UUID string
 1797636000513-0    repeated_crashes       6ccaa7ba-c5e3-4bdb-965d-a8dcd79ec67f        1  2026-12-18 23:20:00 UTC  Worker stopped before recording an outcome
@@ -113,27 +113,29 @@ ID                 REASON                 JOB                                  A
 Showing 4 of 4 dead letters.
 ```
 
-Use `--count N` and `--after <id>` to page through long lists.
+Use `--count N` and `--after <id>` to page through long lists. The rows
+above come from two runs: the first was captured again after media moved to
+keys, so its error text matches the current code.
 
 ### Inspect one entry
 
 ```powershell
-docker compose exec api python -m app.dlq show 1797635979650-0
+docker compose exec api python -m app.dlq show 1797644150121-0
 ```
 
 ```text
-Dead letter       1797635979650-0
+Dead letter       1797644150121-0
 Reason            max_attempts_exceeded
-Job               f1286833-e047-454f-b9c8-544583425aa6 (current status: DEAD_LETTERED)
-Dead-lettered at  2026-12-18 23:19:39 UTC
-Original message  1797635979626-0 {"attempt": "2", "job_id": "f1286833-e047-454f-b9c8-544583425aa6"}
-Error             [Errno 2] No such file or directory: 'storage/uploads/0868ebaa-4632-4428-ac43-289e50ec8707.png'
+Job               2683b800-8226-4c2c-be95-e0516fd43db2 (current status: DEAD_LETTERED)
+Dead-lettered at  2026-12-19 01:35:50 UTC
+Original message  1797644150098-0 {"attempt": "2", "job_id": "2683b800-8226-4c2c-be95-e0516fd43db2"}
+Error             Media not found: uploads/06404f3d-79f4-4b9a-a191-2a973c256207.png
 
 Attempts
     #  OUTCOME    WORKER               STARTED                  FINISHED                 ERROR
-    1  FAILED     b12f7276f1b6         2026-12-18 23:19:36 UTC  2026-12-18 23:19:36 UTC  [Errno 2] No such file or directory: ...
-    2  FAILED     a33be23faa2f         2026-12-18 23:19:37 UTC  2026-12-18 23:19:37 UTC  [Errno 2] No such file or directory: ...
-    3  FAILED     b12f7276f1b6         2026-12-18 23:19:39 UTC  2026-12-18 23:19:39 UTC  [Errno 2] No such file or directory: ...
+    1  FAILED     efa5ebc7ec3d         2026-12-19 01:35:47 UTC  2026-12-19 01:35:47 UTC  Media not found: ...
+    2  FAILED     9c706a221228         2026-12-19 01:35:48 UTC  2026-12-19 01:35:48 UTC  Media not found: ...
+    3  FAILED     efa5ebc7ec3d         2026-12-19 01:35:50 UTC  2026-12-19 01:35:50 UTC  Media not found: ...
 ```
 
 The attempt errors are shortened here; the tool prints them in full. The

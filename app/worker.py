@@ -5,7 +5,6 @@ import socket
 import time
 from collections.abc import Callable
 from enum import Enum
-from pathlib import Path
 
 from app.database import create_database_engine
 from app.database_job_store import DatabaseJobStore
@@ -18,7 +17,7 @@ from app.job_queue import (
 )
 from app.job_service import JobNotFoundError, JobService
 from app.job_store import ABANDONED_ATTEMPT_ERROR
-from app.media_storage import LocalMediaStorage, MediaStorage
+from app.media_storage import MediaStorage, create_media_storage_from_env
 from app.models import AttemptOutcome, JobAttempt, JobStatus
 from app.redis_client import create_redis_client
 
@@ -266,13 +265,14 @@ def poll_once(
 
 
 def run_worker() -> None:
+    # First, so a storage misconfiguration stops the worker before it connects.
+    storage = create_media_storage_from_env()
     engine = create_database_engine()
     redis_client = create_redis_client()
     queue = RedisJobQueue(redis_client)
     service = JobService(DatabaseJobStore(engine))
     consumer = os.getenv("FORGEQUEUE_WORKER_NAME", socket.gethostname())
     max_attempts = int(os.getenv("FORGEQUEUE_MAX_ATTEMPTS", "3"))
-    storage = LocalMediaStorage(Path(os.getenv("FORGEQUEUE_MEDIA_ROOT", "storage")))
     stopping = False
 
     def handle(message: QueueMessage) -> None:

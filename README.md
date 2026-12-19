@@ -28,8 +28,9 @@ services, automated tests, and repeatable performance measurement.
 - A multi-service Docker Compose development environment
 - Unit tests, plus integration tests against real PostgreSQL and Redis, run in
   GitHub Actions CI
-- An S3 storage adapter (not yet wired into the worker) and a documented AWS
-  deployment path, without provisioning paid infrastructure
+- Media storage on local disk or Amazon S3, selected by configuration. In S3
+  mode results are served through short-lived presigned URLs. The S3 path is
+  tested against moto, a local fake of S3, including a full Compose run
 - An end-to-end concurrency benchmark
 
 ## Architecture
@@ -159,6 +160,31 @@ The dashboard stores friendly filenames in browser local storage. PostgreSQL
 stores UUID job identifiers and processing metadata; authentication and
 per-user ownership are intentionally outside the current project scope.
 
+### Media storage
+
+Jobs record media keys such as `uploads/<uuid>.png` and
+`results/<job id>.png`, which mean the same thing in either backend. The API
+and every worker must be given the same settings:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FORGEQUEUE_STORAGE_BACKEND` | `local` | `local` or `s3` |
+| `FORGEQUEUE_MEDIA_ROOT` | `storage` | Directory for local storage |
+| `FORGEQUEUE_S3_BUCKET` | none | Bucket name; required for `s3` |
+| `FORGEQUEUE_S3_REGION` | none | Bucket Region; required for `s3` |
+| `FORGEQUEUE_S3_ENDPOINT_URL` | none | Only for a local S3 fake |
+
+A process with incomplete S3 settings refuses to start. S3 credentials come
+from boto3's default chain, which on EC2 is the instance role; the settings
+never contain keys. In S3 mode, `GET /jobs/{id}/result` answers with a 302
+redirect to a presigned URL that expires after 5 minutes.
+
+To run the whole stack in S3 mode against moto instead of AWS:
+
+```powershell
+docker compose -f compose.yaml -f compose.s3-local.yaml up -d --build
+```
+
 ## Development without Docker
 
 Python 3.14, PostgreSQL, and Redis must already be running. Create a virtual
@@ -245,6 +271,7 @@ tests/                  Unit and API tests
 tests/integration/      PostgreSQL and Redis integration tests
 docs/                   Design and benchmark documentation
 compose.yaml            Local multi-service environment
+compose.s3-local.yaml   Override that runs the stack against a fake S3
 Dockerfile              Shared API and worker image
 ```
 
@@ -258,8 +285,11 @@ Dockerfile              Shared API and worker image
   cannot process other jobs. A delayed-retry scheduler would remove this.
 - The main job stream is never trimmed, so acknowledged messages accumulate
   in Redis memory.
-- Local Docker uses a shared media volume. Multi-host deployment should use the
-  existing S3 adapter or another object store.
+- Local storage needs the API and workers to share one volume, so it only
+  works on a single host. S3 mode removes that limit.
+- The result is uploaded before the job is marked completed, so a crash in
+  between can leave an orphaned object. The retry overwrites it, because each
+  job has one fixed result key, but if every retry fails the object stays.
 - The application does not yet implement accounts, authorization, rate limits,
   or per-user job history.
 - A production readiness check should verify PostgreSQL and Redis, rather than

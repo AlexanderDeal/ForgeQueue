@@ -1,4 +1,3 @@
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -24,8 +23,8 @@ from app.job_service import JobNotFoundError, JobService
 from app.job_queue import JobQueueProtocol, RedisJobQueue
 from app.media_storage import (
     LocalLocation,
-    LocalMediaStorage,
     MediaStorage,
+    create_media_storage_from_env,
 )
 from app.models import JobStatus
 from app.redis_client import create_redis_client
@@ -46,6 +45,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # First, so a storage misconfiguration stops startup before anything
+    # else connects. The API and workers must be given the same settings.
+    media_storage = create_media_storage_from_env()
     engine = create_database_engine()
     job_store = DatabaseJobStore(engine)
     job_service = JobService(job_store)
@@ -53,10 +55,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     job_queue = RedisJobQueue(redis_client)
     app.state.job_service = job_service
     app.state.job_queue = job_queue
-    # Must use the same root as the workers, which share it through a volume.
-    app.state.media_storage = LocalMediaStorage(
-        Path(os.getenv("FORGEQUEUE_MEDIA_ROOT", "storage"))
-    )
+    app.state.media_storage = media_storage
 
     try:
         yield

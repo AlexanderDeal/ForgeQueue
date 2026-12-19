@@ -10,7 +10,9 @@ from app.media_storage import (
     MediaStorage,
     RemoteLocation,
     S3MediaStorage,
+    StorageConfigError,
     content_type_for,
+    create_media_storage_from_env,
 )
 from tests.conftest import MEDIA_BUCKET as BUCKET
 from tests.conftest import MEDIA_REGION as REGION
@@ -155,3 +157,78 @@ def test_content_type_comes_from_the_key_extension(key: str, expected: str) -> N
 def test_unknown_extension_has_no_content_type(key: str) -> None:
     with pytest.raises(ValueError):
         content_type_for(key)
+
+
+def test_local_storage_is_the_default(tmp_path: Path) -> None:
+    storage = create_media_storage_from_env({})
+
+    assert isinstance(storage, LocalMediaStorage)
+    assert storage.root == Path("storage")
+
+
+def test_local_storage_uses_the_configured_root() -> None:
+    storage = create_media_storage_from_env(
+        {"FORGEQUEUE_STORAGE_BACKEND": "local", "FORGEQUEUE_MEDIA_ROOT": "/app/storage"}
+    )
+
+    assert isinstance(storage, LocalMediaStorage)
+    assert storage.root == Path("/app/storage")
+
+
+def test_s3_storage_uses_the_configured_bucket_and_region(fake_aws_credentials: None) -> None:
+    storage = create_media_storage_from_env(
+        {
+            "FORGEQUEUE_STORAGE_BACKEND": "s3",
+            "FORGEQUEUE_S3_BUCKET": "my-bucket",
+            "FORGEQUEUE_S3_REGION": "us-east-2",
+        }
+    )
+
+    assert isinstance(storage, S3MediaStorage)
+    assert storage.bucket == "my-bucket"
+    assert storage.client.meta.region_name == "us-east-2"
+    url = urlsplit(storage.locate("results/a.png").url)
+    assert url.netloc == "my-bucket.s3.us-east-2.amazonaws.com"
+
+
+def test_s3_endpoint_override_uses_path_style_urls(fake_aws_credentials: None) -> None:
+    # A local S3 fake answers on one host, so the bucket goes in the path
+    # instead of the hostname. Only used for development and tests.
+    storage = create_media_storage_from_env(
+        {
+            "FORGEQUEUE_STORAGE_BACKEND": "s3",
+            "FORGEQUEUE_S3_BUCKET": "my-bucket",
+            "FORGEQUEUE_S3_REGION": "us-east-2",
+            "FORGEQUEUE_S3_ENDPOINT_URL": "http://moto:5000",
+        }
+    )
+
+    assert isinstance(storage, S3MediaStorage)
+    url = urlsplit(storage.locate("results/a.png").url)
+    assert (url.scheme, url.netloc, url.path) == ("http", "moto:5000", "/my-bucket/results/a.png")
+
+
+@pytest.mark.parametrize(
+    ("environ", "missing"),
+    [
+        ({"FORGEQUEUE_S3_REGION": "us-east-2"}, ["FORGEQUEUE_S3_BUCKET"]),
+        ({"FORGEQUEUE_S3_BUCKET": "b"}, ["FORGEQUEUE_S3_REGION"]),
+        ({}, ["FORGEQUEUE_S3_BUCKET", "FORGEQUEUE_S3_REGION"]),
+        ({"FORGEQUEUE_S3_BUCKET": " ", "FORGEQUEUE_S3_REGION": "us-east-2"}, ["FORGEQUEUE_S3_BUCKET"]),
+    ],
+)
+def test_incomplete_s3_configuration_fails_at_startup(
+    environ: dict[str, str], missing: list[str]
+) -> None:
+    # Failing here, when the process starts, beats failing on the first
+    # upload after the deployment looked healthy.
+    with pytest.raises(StorageConfigError) as exc_info:
+        create_media_storage_from_env({"FORGEQUEUE_STORAGE_BACKEND": "s3", **environ})
+
+    for name in missing:
+        assert name in str(exc_info.value)
+
+
+def test_unknown_storage_backend_fails_at_startup() -> None:
+    with pytest.raises(StorageConfigError, match="FORGEQUEUE_STORAGE_BACKEND"):
+        create_media_storage_from_env({"FORGEQUEUE_STORAGE_BACKEND": "gcs"})
