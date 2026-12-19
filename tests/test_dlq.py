@@ -112,15 +112,17 @@ def test_list_shows_each_entry_and_total(
 def test_list_pages_with_after(
     cli: Cli, service: JobService, queue: InMemoryJobQueue, tmp_path: Path
 ) -> None:
-    _, first = dead_lettered_job(service, queue, tmp_path)
-    _, second = dead_lettered_job(service, queue, tmp_path)
+    first_job, first = dead_lettered_job(service, queue, tmp_path)
+    second_job, _ = dead_lettered_job(service, queue, tmp_path)
 
     _, page_one = cli("list", "--count", "1")
     _, page_two = cli("list", "--count", "1", "--after", first)
 
-    assert first in page_one and second not in page_one
+    # Compare job UUIDs: an in-memory entry ID such as "2-0" is short enough
+    # to turn up by chance inside a random UUID on the other page.
+    assert str(first_job.id) in page_one and str(second_job.id) not in page_one
     assert f"--after {first}" in page_one
-    assert second in page_two and first not in page_two
+    assert str(second_job.id) in page_two and str(first_job.id) not in page_two
 
 
 def test_show_displays_entry_job_status_and_attempt_history(
