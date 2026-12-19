@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -42,13 +45,38 @@ jobs:
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest
 
-  docker:
-    runs-on: ubuntu-latest
+  # Builds one image, runs the production stack from it, and on main publishes
+  # that same image. Branches and pull requests stop after the test.
+  image:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/alexanderdeal/forgequeue:${{ github.sha }}
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      # Pinned to a commit because this job can publish: a tag can be moved.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          context: .
-          push: false
-          tags: forgequeue:ci
+          persist-credentials: false
+      - name: Build
+        run: |
+          docker build -t "$IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Run the production stack from the image
+        run: deploy/smoke-test.sh "$IMAGE"
+      - name: Publish
+        id: publish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$REGISTRY_TOKEN"
+          digest=$(deploy/publish-image.sh "$IMAGE")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "::notice::Published ${IMAGE%:*}@$digest"

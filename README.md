@@ -249,9 +249,20 @@ database whose name does not contain `test`. Redis tests use uniquely named
 streams and delete only those.
 
 GitHub Actions runs every test against PostgreSQL and Redis service
-containers and builds the Docker image on every push and pull request. CI
-sets `FORGEQUEUE_REQUIRE_INTEGRATION=1`, so a missing service fails the
-build instead of silently skipping the integration tests.
+containers on every push and pull request. CI sets
+`FORGEQUEUE_REQUIRE_INTEGRATION=1`, so a missing service fails the build
+instead of silently skipping the integration tests.
+
+If the tests pass, CI builds the Docker image for ARM and runs the production
+stack from it: it migrates a database, uploads a picture and checks the
+thumbnail. On `main`, that same image is then published to GitHub's container
+registry, tagged with its commit. To run the check locally, with ports 80 and
+5000 free:
+
+```sh
+docker build -t forgequeue:local .
+sh deploy/smoke-test.sh forgequeue:local
+```
 
 ## Performance
 
@@ -291,6 +302,8 @@ compose.yaml            Local multi-service environment
 compose.s3-local.yaml   Override that runs the stack against a fake S3
 compose.prod.yaml       Single-server production stack
 deploy/create-env.sh    Generates the production .env on the server
+deploy/smoke-test.sh    Runs one job through the stack from a built image
+deploy/publish-image.sh Pushes an image and prints its digest
 infra/forgequeue.yaml   CloudFormation template for the AWS deployment
 infra/forgequeue-github.yaml  Keyless AWS sign-in for GitHub Actions
 Dockerfile              Shared API and worker image
