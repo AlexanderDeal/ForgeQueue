@@ -1,0 +1,119 @@
+# Unit tests for alerts.yml: promtool test rules alerts.test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="forgequeue", instance="api:8000"}'
+        values: "1 1 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ForgeQueueApiDown
+        exp_alerts: []  # down for less than a minute
+      - eval_time: 4m
+        alertname: ForgeQueueApiDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: forgequeue, instance: "api:8000"}
+            exp_annotations:
+              summary: Prometheus cannot read /metrics from the API.
+
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_metrics_source_up{job="forgequeue", instance="api:8000", source="redis"}'
+        values: "1 0 0 0 0"
+      - series: 'forgequeue_metrics_source_up{job="forgequeue", instance="api:8000", source="postgres"}'
+        values: "1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ForgeQueueMetricsSourceDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: forgequeue, instance: "api:8000", source: redis}
+            exp_annotations:
+              summary: The API cannot read redis.
+
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_queue_oldest_waiting_seconds{job="forgequeue", instance="api:8000"}'
+        values: "30 90 150 210 270 330"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ForgeQueueJobsWaitingTooLong
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ForgeQueueJobsWaitingTooLong
+        exp_alerts:
+          - exp_labels: {severity: warning, job: forgequeue, instance: "api:8000"}
+            exp_annotations:
+              summary: A job has waited over 2 minutes for a worker.
+
+  # No workers and jobs waiting: fires.
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_workers_active{job="forgequeue", instance="api:8000"}'
+        values: "0x5"
+      - series: 'forgequeue_queue_waiting_jobs{job="forgequeue", instance="api:8000"}'
+        values: "5x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ForgeQueueNoActiveWorkers
+        exp_alerts:
+          - exp_labels: {severity: critical, job: forgequeue, instance: "api:8000"}
+            exp_annotations:
+              summary: Jobs are waiting and no worker has read the queue for a minute.
+
+  # No workers but nothing to do: quiet.
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_workers_active{job="forgequeue", instance="api:8000"}'
+        values: "0x5"
+      - series: 'forgequeue_queue_waiting_jobs{job="forgequeue", instance="api:8000"}'
+        values: "0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ForgeQueueNoActiveWorkers
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_dead_letter_jobs{job="forgequeue", instance="api:8000"}'
+        values: "0x10 1x15"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: ForgeQueueNewDeadLetters
+        exp_alerts:
+          - exp_labels: {severity: warning, job: forgequeue, instance: "api:8000"}
+            exp_annotations:
+              summary: Jobs were dead-lettered in the last 10 minutes.
+      - eval_time: 25m
+        alertname: ForgeQueueNewDeadLetters
+        exp_alerts: []  # none new in the last 10 minutes
+
+  # Half of attempts fail: fires.
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_job_attempts_total{job="forgequeue", instance="api:8000", outcome="succeeded"}'
+        values: "0+60x20"
+      - series: 'forgequeue_job_attempts_total{job="forgequeue", instance="api:8000", outcome="failed"}'
+        values: "0+60x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForgeQueueHighFailureRate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Over 20% of attempts in the last 5 minutes failed or were abandoned.
+
+  # One in eleven fails: quiet.
+  - interval: 1m
+    input_series:
+      - series: 'forgequeue_job_attempts_total{job="forgequeue", instance="api:8000", outcome="succeeded"}'
+        values: "0+60x20"
+      - series: 'forgequeue_job_attempts_total{job="forgequeue", instance="api:8000", outcome="failed"}'
+        values: "0+6x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ForgeQueueHighFailureRate
+        exp_alerts: []

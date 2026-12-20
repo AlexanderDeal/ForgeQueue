@@ -5,6 +5,8 @@ How to tell whether ForgeQueue is working while it runs.
 - [Health and readiness](#health-and-readiness): is it up, and can it work?
 - [Metrics](#metrics): how much work is waiting, how long it takes, and what
   is failing.
+- [Dashboard and alerts](#dashboard-and-alerts): a local Prometheus and
+  Grafana setup.
 
 ## Health and readiness
 
@@ -173,4 +175,90 @@ multiprocess support.
   retries is inside end-to-end time.
 - `/metrics` is as open as the rest of the API. On AWS, the security group
   limits it to one address.
-- Not yet run on AWS, and no alerts are defined.
+- Not yet run on AWS.
+
+## Dashboard and alerts
+
+`compose.monitoring.yaml` adds Prometheus and Grafana to either Compose setup:
+
+```bash
+docker compose -f compose.yaml -f compose.monitoring.yaml up --build
+```
+
+| Service | Address | What it does |
+| --- | --- | --- |
+| Prometheus 3.17.0 | <http://127.0.0.1:9090> | Reads `/metrics` every 5 seconds, keeps 7 days, evaluates the alert rules |
+| Grafana 13.3.3 | <http://127.0.0.1:3000> | Opens on the ForgeQueue dashboard |
+
+The configuration lives in `monitoring/`:
+
+| File | Contents |
+| --- | --- |
+| `prometheus.yml` | What to read and how often |
+| `alerts.yml` | Alert rules |
+| `alerts.test.yml` | Unit tests for the alert rules |
+| `grafana/provisioning/` | The Prometheus data source and where dashboards are |
+| `grafana/dashboards/forgequeue.json` | The dashboard |
+
+### Security
+
+Both services are published on `127.0.0.1` only, so other computers cannot
+reach them. Grafana creates no admin account, so there is no default password
+to forget to change. Everyone is a viewer: the dashboard and data source come
+from files in this repository and change through Git. To change the
+dashboard, edit `forgequeue.json` and restart Grafana
+(`docker compose ... restart grafana`). In a test, Grafana did not pick up an
+edited file while running.
+
+### Alerts
+
+Prometheus evaluates these rules and lists them on its Alerts page. Nothing
+sends notifications; that would need Alertmanager and somewhere to send to.
+
+| Alert | Fires when |
+| --- | --- |
+| `ForgeQueueApiDown` | Prometheus cannot read `/metrics` for 1 minute |
+| `ForgeQueueMetricsSourceDown` | The API cannot read Redis or PostgreSQL for 2 minutes |
+| `ForgeQueueJobsWaitingTooLong` | A job has waited over 2 minutes, for 2 minutes |
+| `ForgeQueueNoActiveWorkers` | Jobs are waiting and no worker has read the queue for a minute, for 2 minutes |
+| `ForgeQueueNewDeadLetters` | There are more dead letters than 10 minutes ago |
+| `ForgeQueueHighFailureRate` | Over 20% of attempts in 5 minutes failed or were abandoned, for 5 minutes |
+
+`alerts.test.yml` feeds each rule made-up series and checks when it fires and
+when it stays quiet, using Prometheus's own `promtool test rules`. The test
+suite runs it in Docker, along with `promtool check config`. Another test
+checks that every metric the dashboard and rules use is one the application
+serves, so renaming a metric cannot silently break a panel.
+
+### Measured locally
+
+Development Compose file with two workers on Docker Desktop, 2026-12-20:
+
+| Check | Result |
+| --- | --- |
+| Every dashboard query | Returned data after 600 uploads |
+| Grafana's home page | Goes to the ForgeQueue dashboard |
+| Signing in as `admin` with the default password | Refused (401) |
+| Saving a dashboard as the anonymous viewer | Refused (403) |
+| One minute of uploads from 16 clients | 7,663 accepted (about 128 a second), all completed |
+| During that minute | Backlog peaked at 3,945; about 64 attempts a second |
+| After the uploads stopped | Backlog drained in 65 seconds |
+| `/metrics` read time from PostgreSQL | Rose from 5 to 27 ms as the jobs table grew to about 7,700 rows |
+| Both workers stopped with 20 jobs waiting | `ForgeQueueNoActiveWorkers` pending after 70 s, firing after 191 s, cleared 12 s after the workers restarted |
+
+### Percentiles are estimates
+
+Prometheus works out percentiles from histogram buckets, so it can only place
+a value somewhere inside a bucket. After the minute of uploads above, for
+successful attempts:
+
+| | Median | 95th percentile |
+| --- | --- | --- |
+| Exact, from the database | 25.2 ms | 27.8 ms |
+| Prometheus estimate | 27.3 ms | 47.7 ms |
+
+Both true values fall in the 25 to 50 ms bucket, and the estimate assumes
+values are spread evenly across it. Before the 10 and 25 ms buckets were
+added, every attempt fell in the first bucket and the estimates were always
+25 ms and 47.5 ms. Finer buckets give closer estimates at the cost of more
+series to store.

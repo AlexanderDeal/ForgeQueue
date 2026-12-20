@@ -42,6 +42,8 @@ S3 bucket. The file picker is cut from the recording.*
   a health check and automatic rollback
 - Prometheus metrics for queue depth, job timings, failures and retries, plus
   separate liveness and readiness checks ([details](docs/observability.md))
+- A local Prometheus and Grafana setup with a ready-made dashboard and
+  unit-tested alert rules
 - An end-to-end concurrency benchmark
 
 ## Architecture
@@ -273,6 +275,24 @@ running, which is the normal state of this demo. To run the check locally, with 
 docker build -t forgequeue:local .
 sh deploy/smoke-test.sh forgequeue:local
 ```
+
+## Monitoring
+
+Add `compose.monitoring.yaml` to start Prometheus and Grafana beside the
+application:
+
+```bash
+docker compose -f compose.yaml -f compose.monitoring.yaml up --build
+```
+
+- Grafana dashboard: <http://127.0.0.1:3000>
+- Prometheus, including its Alerts page: <http://127.0.0.1:9090>
+
+![Grafana dashboard during a minute of uploads faster than two workers could process: the backlog rises to about 3,600 jobs and drains](docs/grafana-dashboard.png)
+
+The screenshot was taken during a minute of uploads at about 128 a second,
+faster than two workers could process them. See
+[docs/observability.md](docs/observability.md#dashboard-and-alerts).
 
 ## Performance
 

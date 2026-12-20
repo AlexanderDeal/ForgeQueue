@@ -1,0 +1,55 @@
+# Alert rules. Prometheus evaluates them and shows them on its Alerts page;
+# nothing sends notifications, which would need Alertmanager.
+groups:
+  - name: forgequeue
+    rules:
+      - alert: ForgeQueueApiDown
+        expr: up{job="forgequeue"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Prometheus cannot read /metrics from the API.
+
+      - alert: ForgeQueueMetricsSourceDown
+        expr: forgequeue_metrics_source_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The API cannot read {{ $labels.source }}.
+
+      - alert: ForgeQueueJobsWaitingTooLong
+        expr: forgequeue_queue_oldest_waiting_seconds > 120
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: A job has waited over 2 minutes for a worker.
+
+      - alert: ForgeQueueNoActiveWorkers
+        expr: forgequeue_workers_active == 0 and forgequeue_queue_waiting_jobs > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Jobs are waiting and no worker has read the queue for a minute.
+
+      # Compared with 10 minutes ago rather than with rate(): this is a
+      # gauge, and replaying entries lowers it.
+      - alert: ForgeQueueNewDeadLetters
+        expr: forgequeue_dead_letter_jobs > forgequeue_dead_letter_jobs offset 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Jobs were dead-lettered in the last 10 minutes.
+
+      - alert: ForgeQueueHighFailureRate
+        expr: >
+          sum(rate(forgequeue_job_attempts_total{outcome=~"failed|abandoned"}[5m]))
+          / sum(rate(forgequeue_job_attempts_total[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Over 20% of attempts in the last 5 minutes failed or were abandoned.
