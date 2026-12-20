@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 
+# One run per branch at a time, in order, so a slow older run cannot deploy
+# over a newer one. If several pushes wait, GitHub keeps only the newest.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -80,3 +86,31 @@ jobs:
           digest=$(deploy/publish-image.sh "$IMAGE")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "::notice::Published ${IMAGE%:*}@$digest"
+
+  # Signs in to AWS without stored keys and asks the server to switch to the
+  # image that was just tested. Skips when no server is running.
+  deploy:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      # Lets this job ask GitHub for a signed identity token. AWS accepts it
+      # only from main, through the role in infra/forgequeue-github.yaml.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: deploy-${{ github.run_id }}
+          aws-region: us-east-2
+          mask-aws-account-id: true
+      - name: Deploy
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: deploy/start-deploy.sh "$GITHUB_SHA" "$DIGEST"

@@ -256,7 +256,9 @@ instead of silently skipping the integration tests.
 If the tests pass, CI builds the Docker image for ARM and runs the production
 stack from it: it migrates a database, uploads a picture and checks the
 thumbnail. On `main`, that same image is then published to GitHub's container
-registry, tagged with its commit. To run the check locally, with ports 80 and
+registry, tagged with its commit. A last job signs in to AWS without stored
+keys and asks the server to switch to that image. It skips when no server is
+running, which is the normal state of this demo. To run the check locally, with ports 80 and
 5000 free:
 
 ```sh
@@ -305,6 +307,7 @@ deploy/create-env.sh    Generates the production .env on the server
 deploy/smoke-test.sh    Runs one job through the stack from a built image
 deploy/publish-image.sh Pushes an image and prints its digest
 deploy/deploy.sh        Switches the server to an image, with rollback
+deploy/start-deploy.sh  Asks AWS to run a deploy and reports the result
 infra/forgequeue.yaml   CloudFormation template for the AWS deployment
 infra/forgequeue-github.yaml  Keyless AWS sign-in for GitHub Actions
 Dockerfile              Shared API and worker image

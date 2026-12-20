@@ -223,6 +223,30 @@ not undo database migrations, and it fails if a newer commit has already
 migrated the database, because the earlier code does not know that revision.
 In that case, fix the problem in a new commit instead.
 
+### Deploy automatically from GitHub
+
+Every push to `main` that passes CI also runs a `deploy` job:
+
+1. GitHub signs an identity token for the run, and AWS exchanges it for
+   credentials that last at most an hour. No AWS key is stored. Only `main` of
+   this repository is trusted, through the role in
+   `infra/forgequeue-github.yaml`.
+2. The job runs one fixed command on the server, the `forgequeue-deploy`
+   document in `infra/forgequeue.yaml`. It accepts a commit and an image digest,
+   and refuses a commit that is not on `main`.
+3. `deploy/deploy.sh` on the server downloads the image, migrates the database,
+   switches, and checks the API and workers. If the new version is unhealthy, it
+   restores the last healthy one and the job fails.
+
+Without a `forgequeue` stack the job skips. The job output is public, so
+application logs stay on the server in `/opt/forgequeue/.deploy.log`.
+
+There is one server, so each deploy has a few seconds of downtime. A rollback
+does not undo migrations, so each one must also work with the version before it.
+
+Status: tested end to end against a local server in a container. It has not yet
+deployed to AWS.
+
 ## Operate
 
 ### Change the allowed IP address
