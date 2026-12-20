@@ -88,3 +88,11 @@ def test_every_application_service_runs_the_same_image(compose: dict[str, Any]) 
     # one locally, so the migration, API and workers can never be mixed.
     images = {compose["services"][name]["image"] for name in ("migrate", "api", "worker")}
     assert images == {"${FORGEQUEUE_IMAGE:-forgequeue:local}"}
+
+
+def test_workers_get_time_to_finish_their_job_on_a_deploy(
+    compose: dict[str, Any],
+) -> None:
+    # Docker kills a container 10 seconds after asking it to stop. After 60,
+    # another worker may take over the job, so waiting longer gains nothing.
+    assert compose["services"]["worker"]["stop_grace_period"] == "60s"
