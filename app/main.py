@@ -17,17 +17,20 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, RedirectResponse
 from PIL import Image, UnidentifiedImageError
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest
 
 from app.api_models import JobResponse
 from app.database import build_database_url, create_database_engine
 from app.database_job_store import DatabaseJobStore
 from app.job_service import JobNotFoundError, JobService
 from app.job_queue import JobQueueProtocol, RedisJobQueue
+from app.job_stats import read_job_stats
 from app.media_storage import (
     LocalLocation,
     MediaStorage,
     create_media_storage_from_env,
 )
+from app.metrics import MetricsCollector, build_registry
 from app.models import JobStatus
 from app.readiness import CHECK_TIMEOUT_SECONDS, PostgresCheck, RedisCheck
 from app.redis_client import create_redis_client, redis_url
@@ -63,10 +66,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         "postgres": PostgresCheck(build_database_url()),
         "redis": RedisCheck(redis_url()),
     }
+    # Its own Redis client, with a time limit, so a stuck Redis cannot hold
+    # up /metrics. PostgreSQL reads get a statement time limit instead.
+    metrics_redis_client = create_redis_client(timeout_seconds=CHECK_TIMEOUT_SECONDS)
+    metrics_queue = RedisJobQueue(metrics_redis_client)
+    app.state.metrics_registry = build_registry(
+        MetricsCollector(metrics_queue.stats, lambda: read_job_stats(engine))
+    )
 
     try:
         yield
     finally:
+        metrics_redis_client.close()
         redis_client.close()
         engine.dispose()
 
@@ -84,6 +95,10 @@ def get_job_queue(request: Request) -> JobQueueProtocol:
 
 def get_media_storage(request: Request) -> MediaStorage:
     return request.app.state.media_storage
+
+
+def get_metrics_registry(request: Request) -> CollectorRegistry:
+    return request.app.state.metrics_registry
 
 
 def get_readiness_checks(request: Request) -> Mapping[str, Callable[[], bool]]:
@@ -135,6 +150,14 @@ def read_ready(
         "status": "ready" if ready else "not ready",
         "checks": {name: "ok" if ok else "unavailable" for name, ok in results.items()},
     }
+
+
+@app.get("/metrics", include_in_schema=False)
+def read_metrics(
+    registry: Annotated[CollectorRegistry, Depends(get_metrics_registry)],
+) -> Response:
+    """Prometheus metrics, computed from Redis and PostgreSQL on each read."""
+    return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/jobs", response_model=JobResponse, status_code=201)
