@@ -148,3 +148,11 @@ def test_sources_are_read_at_the_same_time(serve) -> None:
     started = time.monotonic()
     serve(read_queue=slow(QUEUE), read_jobs=slow(JOBS))
     assert time.monotonic() - started < 1.1
+
+
+def test_buckets_can_tell_fast_attempts_apart() -> None:
+    # A thumbnail attempt takes about 40 ms. With no bucket bound below 50 ms,
+    # every attempt lands in the first bucket and Prometheus can only guess a
+    # median of 25 ms and a 95th percentile of 47.5 ms, whatever the truth.
+    assert sum(1 for bound in DURATION_BUCKETS if bound < 0.05) >= 2
+    assert list(DURATION_BUCKETS) == sorted(DURATION_BUCKETS)

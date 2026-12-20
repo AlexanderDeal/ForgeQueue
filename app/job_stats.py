@@ -16,9 +16,10 @@ from sqlalchemy import Connection, Engine, text
 
 from app.models import AttemptOutcome, JobStatus
 
-# Upper bounds in seconds. A thumbnail takes well under a second; waits and
-# end-to-end times include retry back-off, which reaches 30 seconds.
-DURATION_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
+# Upper bounds in seconds. A thumbnail attempt takes 25 to 50 ms, so two
+# bounds sit below 50 ms to tell fast attempts apart. Waits and end-to-end
+# times include retry back-off, which reaches 30 seconds.
+DURATION_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
 
 # Abandoned attempts are left out of attempt timings: their finish time is
 # when the crash was noticed, not when the work stopped.
