@@ -3,7 +3,7 @@ import os
 import signal
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from enum import Enum
 
 from app.database import create_database_engine
@@ -31,6 +31,19 @@ logger = logging.getLogger("forgequeue.worker")
 
 THUMBNAIL_SIZE = (200, 200)
 ERROR_PAUSE_SECONDS = 1
+# How long a worker waits for a new message before checking for stale ones.
+BLOCK_MS = 5000
+# How long a delivered message may sit unacknowledged before another worker
+# takes it over. Longer than any normal job, so a live worker keeps its job.
+RECLAIM_AFTER_MS = 60_000
+
+
+def reclaim_after_ms_from_env(environ: Mapping[str, str] = os.environ) -> int:
+    """Read FORGEQUEUE_RECLAIM_AFTER_MS. Tests shorten it to recover quickly."""
+    value = int(environ.get("FORGEQUEUE_RECLAIM_AFTER_MS", RECLAIM_AFTER_MS))
+    if value <= 0:
+        raise ValueError("FORGEQUEUE_RECLAIM_AFTER_MS must be positive")
+    return value
 
 
 def output_key_for(input_key: str, job_id: object) -> str:
@@ -218,6 +231,8 @@ def poll_once(
     queue: JobQueueProtocol,
     consumer: str,
     handle: Callable[[QueueMessage], None],
+    block_ms: int = BLOCK_MS,
+    reclaim_after_ms: int = RECLAIM_AFTER_MS,
 ) -> PollOutcome:
     """Fetch and handle at most one message.
 
@@ -229,9 +244,9 @@ def poll_once(
     unreachable, propagate to the caller.
     """
     try:
-        message = queue.dequeue(consumer)
+        message = queue.dequeue(consumer, timeout_ms=block_ms)
         if message is None:
-            message = queue.recover_stale(consumer)
+            message = queue.recover_stale(consumer, min_idle_ms=reclaim_after_ms)
     except MalformedMessageError as exc:
         logger.error(
             "malformed_message_dead_lettered message_id=%s fields=%r",
@@ -273,6 +288,7 @@ def run_worker() -> None:
     service = JobService(DatabaseJobStore(engine))
     consumer = os.getenv("FORGEQUEUE_WORKER_NAME", socket.gethostname())
     max_attempts = int(os.getenv("FORGEQUEUE_MAX_ATTEMPTS", "3"))
+    reclaim_after_ms = reclaim_after_ms_from_env()
     stopping = False
 
     def handle(message: QueueMessage) -> None:
@@ -290,7 +306,9 @@ def run_worker() -> None:
     try:
         while not stopping:
             try:
-                outcome = poll_once(queue, consumer, handle)
+                outcome = poll_once(
+                    queue, consumer, handle, reclaim_after_ms=reclaim_after_ms
+                )
             except Exception:
                 # Keep the process alive through Redis outages.
                 logger.exception("poll_failed consumer=%s", consumer)

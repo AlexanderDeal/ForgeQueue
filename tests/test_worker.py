@@ -419,6 +419,8 @@ class ScriptedQueue(InMemoryJobQueue):
         super().__init__()
         self._dequeued = dequeued
         self._reclaimed = reclaimed
+        self.dequeue_timeouts: list[int] = []
+        self.reclaim_idle_times: list[int] = []
 
     @staticmethod
     def _deliver(result: QueueMessage | Exception | None) -> QueueMessage | None:
@@ -427,12 +429,38 @@ class ScriptedQueue(InMemoryJobQueue):
         return result
 
     def dequeue(self, consumer: str, timeout_ms: int = 5000) -> QueueMessage | None:
+        self.dequeue_timeouts.append(timeout_ms)
         return self._deliver(self._dequeued)
 
     def recover_stale(
         self, consumer: str, min_idle_ms: int = 60_000
     ) -> QueueMessage | None:
+        self.reclaim_idle_times.append(min_idle_ms)
         return self._deliver(self._reclaimed)
+
+
+def test_poll_once_waits_and_reclaims_on_the_production_schedule() -> None:
+    queue = ScriptedQueue()
+    poll_once(queue, "worker-1", lambda message: None)
+    assert queue.dequeue_timeouts == [5000]
+    # A job is taken from a worker only after a minute without progress.
+    assert queue.reclaim_idle_times == [60_000]
+
+
+def test_poll_once_timings_can_be_shortened_for_tests() -> None:
+    queue = ScriptedQueue()
+    poll_once(queue, "worker-1", lambda message: None, block_ms=100, reclaim_after_ms=200)
+    assert queue.dequeue_timeouts == [100]
+    assert queue.reclaim_idle_times == [200]
+
+
+def test_reclaim_delay_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.worker import reclaim_after_ms_from_env
+
+    assert reclaim_after_ms_from_env({}) == 60_000
+    assert reclaim_after_ms_from_env({"FORGEQUEUE_RECLAIM_AFTER_MS": "500"}) == 500
+    with pytest.raises(ValueError):
+        reclaim_after_ms_from_env({"FORGEQUEUE_RECLAIM_AFTER_MS": "0"})
 
 
 def test_poll_once_hands_new_message_to_handler() -> None:
