@@ -1,4 +1,3 @@
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -49,12 +48,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # First, so a storage misconfiguration stops startup before anything
     # else connects. The API and workers must be given the same settings.
     media_storage = create_media_storage_from_env()
-    # ROLLBACK TEST, reverted in the next commit. Real S3 has no endpoint
-    # override, so this fails on AWS but passes every check in CI.
-    if os.getenv("FORGEQUEUE_STORAGE_BACKEND") == "s3" and not os.getenv(
-        "FORGEQUEUE_S3_ENDPOINT_URL"
-    ):
-        raise RuntimeError("rollback test: this version refuses to start on AWS")
     engine = create_database_engine()
     job_store = DatabaseJobStore(engine)
     job_service = JobService(job_store)
