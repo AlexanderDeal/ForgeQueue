@@ -9,7 +9,8 @@ one failed.
 
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from prometheus_client import CollectorRegistry
 from prometheus_client.core import (
@@ -24,6 +25,10 @@ from app.job_queue import QueueStats
 from app.job_stats import DURATION_BUCKETS, Histogram, JobStats
 
 logger = logging.getLogger("forgequeue.metrics")
+
+# How long a read of /metrics waits for its sources. Prometheus gives up on a
+# scrape after 10 seconds by default.
+DEADLINE_SECONDS = 2.5
 
 
 def _gauge(name: str, documentation: str, value: float) -> GaugeMetricFamily:
@@ -113,16 +118,30 @@ def job_metrics(stats: JobStats) -> Iterator[Metric]:
     )
 
 
+def _read_source(
+    read: Callable[[], object], to_metrics: Callable[[object], Iterable[Metric]]
+) -> tuple[list[Metric] | None, float, str | None]:
+    started = time.perf_counter()
+    try:
+        metrics = list(to_metrics(read()))
+    except Exception as exc:
+        # The type only: the message can name hosts or users.
+        return None, time.perf_counter() - started, type(exc).__name__
+    return metrics, time.perf_counter() - started, None
+
+
 class MetricsCollector:
     def __init__(
         self,
         read_queue: Callable[[], QueueStats],
         read_jobs: Callable[[], JobStats],
+        deadline_seconds: float = DEADLINE_SECONDS,
     ) -> None:
         self._sources = {
             "redis": (read_queue, queue_metrics),
             "postgres": (read_jobs, job_metrics),
         }
+        self._deadline_seconds = deadline_seconds
 
     def collect(self) -> Iterator[Metric]:
         up = GaugeMetricFamily(
@@ -135,21 +154,29 @@ class MetricsCollector:
             "How long the last read of this source for /metrics took.",
             labels=["source"],
         )
-        for name, (read, to_metrics) in self._sources.items():
-            started = time.perf_counter()
-            worked = True
-            try:
-                metrics = list(to_metrics(read()))
-            except Exception as exc:
-                worked = False
-                # The type only: the message can name hosts or users.
-                logger.warning(
-                    "metrics_source_failed source=%s error=%s", name, type(exc).__name__
-                )
-                metrics = []
-            seconds.add_metric([name], time.perf_counter() - started)
-            up.add_metric([name], 1 if worked else 0)
-            yield from metrics
+        # Both sources at once, so the slower sets the time, not their sum.
+        # The deadline covers waits the sources' own limits do not, such as
+        # Docker taking 4 seconds to report that a stopped container's name
+        # is unknown. A read still running then counts as failed and is left
+        # to finish on its own.
+        started = time.perf_counter()
+        pool = ThreadPoolExecutor(max_workers=len(self._sources))
+        futures = {
+            name: pool.submit(_read_source, read, to_metrics)
+            for name, (read, to_metrics) in self._sources.items()
+        }
+        pool.shutdown(wait=False)
+        wait(futures.values(), timeout=self._deadline_seconds)
+        for name, future in futures.items():
+            if future.done():
+                metrics, elapsed, error = future.result()
+            else:
+                metrics, elapsed, error = None, time.perf_counter() - started, "Timeout"
+            if error is not None:
+                logger.warning("metrics_source_failed source=%s error=%s", name, error)
+            seconds.add_metric([name], elapsed)
+            up.add_metric([name], 0 if metrics is None else 1)
+            yield from metrics or ()
         yield up
         yield seconds
 

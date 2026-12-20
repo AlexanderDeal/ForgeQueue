@@ -1,6 +1,8 @@
 """Checks on /metrics, the Prometheus page, with fixed numbers in place of
 Redis and PostgreSQL. The real reads are tested in tests/integration."""
 
+import threading
+import time
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -115,3 +117,34 @@ def test_unknown_backlog_is_left_out(serve) -> None:
     samples = serve(read_queue=lambda: QueueStats(None, 1, 0.0, 0, 1))
     assert ("forgequeue_queue_waiting_jobs", ()) not in samples
     assert samples[("forgequeue_queue_in_progress_jobs", ())] == 1
+
+
+def test_a_stuck_source_cannot_hold_up_the_page(serve) -> None:
+    # Docker takes 4 seconds to report that a stopped container's name is
+    # unknown, before the Redis client's own time limit starts.
+    release = threading.Event()
+
+    def stuck() -> QueueStats:
+        release.wait(30)
+        return QUEUE
+
+    started = time.monotonic()
+    samples = serve(read_queue=stuck)
+    elapsed = time.monotonic() - started
+    release.set()
+
+    assert elapsed < 3
+    assert samples[("forgequeue_metrics_source_up", (("source", "redis"),))] == 0
+    assert samples[("forgequeue_metrics_source_up", (("source", "postgres"),))] == 1
+
+
+def test_sources_are_read_at_the_same_time(serve) -> None:
+    def slow(stats):
+        def read():
+            time.sleep(0.6)
+            return stats
+        return read
+
+    started = time.monotonic()
+    serve(read_queue=slow(QUEUE), read_jobs=slow(JOBS))
+    assert time.monotonic() - started < 1.1
