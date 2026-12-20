@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -11,13 +12,14 @@ from fastapi import (
     File,
     HTTPException,
     Request,
+    Response,
     UploadFile,
 )
 from fastapi.responses import FileResponse, RedirectResponse
 from PIL import Image, UnidentifiedImageError
 
 from app.api_models import JobResponse
-from app.database import create_database_engine
+from app.database import build_database_url, create_database_engine
 from app.database_job_store import DatabaseJobStore
 from app.job_service import JobNotFoundError, JobService
 from app.job_queue import JobQueueProtocol, RedisJobQueue
@@ -27,7 +29,8 @@ from app.media_storage import (
     create_media_storage_from_env,
 )
 from app.models import JobStatus
-from app.redis_client import create_redis_client
+from app.readiness import CHECK_TIMEOUT_SECONDS, PostgresCheck, RedisCheck
+from app.redis_client import create_redis_client, redis_url
 
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
@@ -56,6 +59,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.job_service = job_service
     app.state.job_queue = job_queue
     app.state.media_storage = media_storage
+    app.state.readiness_checks = {
+        "postgres": PostgresCheck(build_database_url()),
+        "redis": RedisCheck(redis_url()),
+    }
 
     try:
         yield
@@ -79,6 +86,10 @@ def get_media_storage(request: Request) -> MediaStorage:
     return request.app.state.media_storage
 
 
+def get_readiness_checks(request: Request) -> Mapping[str, Callable[[], bool]]:
+    return request.app.state.readiness_checks
+
+
 @app.get("/", response_class=FileResponse, include_in_schema=False)
 def read_frontend() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -86,7 +97,44 @@ def read_frontend() -> FileResponse:
 
 @app.get("/health")
 def read_health() -> dict[str, str]:
+    """Liveness: the process is running. Deliberately checks nothing else."""
     return {"status": "ok"}
+
+
+def _passes(check: Callable[[], bool]) -> bool:
+    try:
+        return check()
+    except Exception:
+        return False
+
+
+@app.get(
+    "/ready",
+    responses={503: {"description": "PostgreSQL or Redis cannot be reached"}},
+)
+def read_ready(
+    response: Response,
+    checks: Annotated[Mapping[str, Callable[[], bool]], Depends(get_readiness_checks)],
+) -> dict[str, object]:
+    """Readiness: the API can reach PostgreSQL and Redis right now."""
+    # Run together, so the slowest check sets the time, not their sum. The
+    # deadline covers steps the checks' own limits do not, such as Docker
+    # taking 4 seconds to report that a stopped container's name is unknown.
+    # A check still running then counts as down and finishes on its own.
+    pool = ThreadPoolExecutor(max_workers=max(len(checks), 1))
+    futures = {name: pool.submit(_passes, check) for name, check in checks.items()}
+    pool.shutdown(wait=False)
+    wait(futures.values(), timeout=CHECK_TIMEOUT_SECONDS + 0.5)
+    results = {
+        name: future.done() and future.result() for name, future in futures.items()
+    }
+    ready = all(results.values())
+    if not ready:
+        response.status_code = 503
+    return {
+        "status": "ready" if ready else "not ready",
+        "checks": {name: "ok" if ok else "unavailable" for name, ok in results.items()},
+    }
 
 
 @app.post("/jobs", response_model=JobResponse, status_code=201)
