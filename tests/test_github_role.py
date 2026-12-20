@@ -4,35 +4,18 @@ A mistake here would not break a deployment. It would let someone else in, or
 give a leaked token more power than it needs, and nothing would look wrong.
 """
 
-from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "infra" / "forgequeue-github.yaml"
+from tests.cloudformation import load_template
+
 CLAIM = "token.actions.githubusercontent.com"
-
-
-class CloudFormationLoader(yaml.SafeLoader):
-    """Reads the short function tags, such as !Sub, as {"Sub": value}."""
-
-
-def _function(loader: yaml.SafeLoader, tag: str, node: yaml.Node) -> dict[str, Any]:
-    if isinstance(node, yaml.ScalarNode):
-        return {tag: loader.construct_scalar(node)}
-    if isinstance(node, yaml.SequenceNode):
-        return {tag: loader.construct_sequence(node, deep=True)}
-    return {tag: loader.construct_mapping(node, deep=True)}
-
-
-CloudFormationLoader.add_multi_constructor("!", _function)
 
 
 @pytest.fixture(scope="module")
 def template() -> dict[str, Any]:
-    with TEMPLATE.open(encoding="utf-8") as file:
-        return yaml.load(file, Loader=CloudFormationLoader)
+    return load_template("forgequeue-github.yaml")
 
 
 @pytest.fixture(scope="module")

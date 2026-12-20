@@ -17,6 +17,7 @@ Metadata:
       - no SSH; access through SSM Session Manager
       - ingress only port 80 from AllowedHttpCidr, never 0.0.0.0/0
       - app deploy is a separate SSM step, not user data
+      - DeployDocument name is referenced by the role in forgequeue-github.yaml
 
 Parameters:
   AllowedHttpCidr:
@@ -322,6 +323,81 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
+
+  DeployDocument:
+    Type: AWS::SSM::Document
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          the only command the GitHub role may run; it runs as root, so its
+          inputs are a commit and a digest, never a command. thin on purpose:
+          deploy logic is deploy/deploy.sh, versioned with the app
+        must:
+          - name stays StackName-deploy; the GitHub role allows exactly that
+          - only commits already on main; check before running repo code
+          - allowedPattern admits hex only, nothing a shell interprets
+          - output is public in GitHub logs; print no secrets or app logs
+    Properties:
+      Name: !Sub "${AWS::StackName}-deploy"
+      DocumentType: Command
+      DocumentFormat: YAML
+      TargetType: /AWS::EC2::Instance
+      # Keeps the name and makes each change the new default version.
+      UpdateMethod: NewVersion
+      Tags:
+        - Key: Project
+          Value: forgequeue
+      Content:
+        schemaVersion: "2.2"
+        description: Deploy one published ForgeQueue image, with rollback
+        parameters:
+          Commit:
+            type: String
+            description: Full hash of a commit on main
+            allowedPattern: "^[0-9a-f]{40}$"
+          Digest:
+            type: String
+            description: Digest of the image built from that commit
+            allowedPattern: "^sha256:[0-9a-f]{64}$"
+        mainSteps:
+          - action: aws:runShellScript
+            name: deploy
+            inputs:
+              timeoutSeconds: "900"
+              runCommand:
+                - !Sub |
+                  set -eu
+                  commit="{{ Commit }}"
+                  digest="{{ Digest }}"
+                  app=/opt/forgequeue
+
+                  if [ ! -d "$app/.git" ]; then
+                    git clone --quiet --no-checkout \
+                      https://github.com/AlexanderDeal/ForgeQueue.git "$app"
+                  fi
+                  cd "$app"
+                  git fetch --quiet origin main
+
+                  # The next steps run code from this commit as root, so it
+                  # must have been merged.
+                  if ! git merge-base --is-ancestor "$commit" origin/main 2>/dev/null; then
+                    echo "deploy: $commit is not on main, so nothing was changed" >&2
+                    exit 1
+                  fi
+
+                  # First deploy only. The database keeps the password it was
+                  # created with, so .env is never written twice.
+                  if [ ! -f .env ]; then
+                    git checkout --quiet --detach "$commit"
+                    deploy/create-env.sh "${MediaBucket}" "${AWS::Region}"
+                  fi
+
+                  # Uses the new commit's script, and leaves the old files in
+                  # place until that script has checked the image.
+                  script=$(mktemp)
+                  trap 'rm -f "$script"' EXIT
+                  git show "$commit:deploy/deploy.sh" > "$script"
+                  sh "$script" "$commit" "$digest"
 
 Outputs:
   InstanceId:
