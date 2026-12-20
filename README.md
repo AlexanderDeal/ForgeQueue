@@ -304,6 +304,7 @@ compose.prod.yaml       Single-server production stack
 deploy/create-env.sh    Generates the production .env on the server
 deploy/smoke-test.sh    Runs one job through the stack from a built image
 deploy/publish-image.sh Pushes an image and prints its digest
+deploy/deploy.sh        Switches the server to an image, with rollback
 infra/forgequeue.yaml   CloudFormation template for the AWS deployment
 infra/forgequeue-github.yaml  Keyless AWS sign-in for GitHub Actions
 Dockerfile              Shared API and worker image

@@ -9,6 +9,12 @@ __pycache__/
 .env.*
 !.env.example
 
+# Written on the server by deploy/deploy.sh
+.deployed
+.deployed.new
+.deploy.lock
+.deploy.log
+
 storage/uploads/*
 storage/results/
 storage/test-tmp/

@@ -219,7 +219,9 @@ aws cloudformation describe-stacks --stack-name forgequeue \
 ```
 
 To roll back, deploy an earlier commit. That changes the code only. It does
-not undo database migrations.
+not undo database migrations, and it fails if a newer commit has already
+migrated the database, because the earlier code does not know that revision.
+In that case, fix the problem in a new commit instead.
 
 ## Operate
 
