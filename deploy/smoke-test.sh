@@ -43,7 +43,7 @@ compose up -d --no-build --quiet-pull
 
 # Through the published port, as a browser would reach it.
 tries=0
-until curl -fsS -m 3 http://localhost/health >/dev/null 2>&1; do
+until curl -fsS -m 5 http://localhost/ready >/dev/null 2>&1; do
     tries=$((tries + 1))
     if [ "$tries" -ge 30 ]; then
         echo "the API did not become healthy" >&2

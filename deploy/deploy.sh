@@ -40,8 +40,9 @@ containers() {
 
 healthy() {
     tries=0
-    # Through the published port, as a browser would reach it.
-    until curl -fsS -m 3 http://localhost/health >/dev/null 2>&1; do
+    # Through the published port, as a browser would reach it. /ready also
+    # checks that the API can reach PostgreSQL and Redis.
+    until curl -fsS -m 5 http://localhost/ready >/dev/null 2>&1; do
         tries=$((tries + 1))
         [ "$tries" -lt 10 ] || return 1
         sleep 2

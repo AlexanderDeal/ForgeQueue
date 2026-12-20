@@ -47,6 +47,7 @@ echo "git $*" >> "$CALLS"
 [ "${FAIL_GIT:-}" != yes ]
 """
 CURL = r"""#!/bin/sh
+echo "curl $*" >> "$CALLS"
 [ "${FAIL_CURL:-}" != "$FORGEQUEUE_IMAGE" ]
 """
 FLOCK = r"""#!/bin/sh
@@ -252,3 +253,9 @@ def test_application_logs_stay_on_the_server(deploy: Deploy, server: Path) -> No
     result, _ = deploy(NEW_COMMIT, NEW_DIGEST, FAIL_UP=NEW_IMAGE)
     assert "private-application-log" not in result.stdout + result.stderr
     assert "private-application-log" in (server / ".deploy.log").read_text()
+
+
+def test_new_version_must_reach_its_dependencies(deploy: Deploy) -> None:
+    _, calls = deploy(NEW_COMMIT, NEW_DIGEST)
+    checks = [c for c in calls if c.startswith("curl ")]
+    assert checks and all(c.endswith("http://localhost/ready") for c in checks)

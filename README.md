@@ -114,6 +114,7 @@ Then open:
 - Dashboard: <http://127.0.0.1:8000>
 - Interactive API documentation: <http://127.0.0.1:8000/docs>
 - Health check: <http://127.0.0.1:8000/health>
+- Readiness check: <http://127.0.0.1:8000/ready>
 
 Compose starts PostgreSQL and Redis, applies Alembic migrations, launches the
 API, and starts two worker replicas. PostgreSQL, Redis, and media data use named
@@ -139,7 +140,8 @@ docker compose down -v
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Check API availability |
+| `GET` | `/health` | Check that the API process is running |
+| `GET` | `/ready` | Check that the API can reach PostgreSQL and Redis (503 if not) |
 | `POST` | `/jobs` | Validate an image and enqueue a job |
 | `GET` | `/jobs/{job_id}` | Read the current job status |
 | `GET` | `/jobs/{job_id}/result` | Download a completed thumbnail |
@@ -332,8 +334,8 @@ Dockerfile              Shared API and worker image
   job has one fixed result key, but if every retry fails the object stays.
 - The application does not yet implement accounts, authorization, rate limits,
   or per-user job history.
-- A production readiness check should verify PostgreSQL and Redis, rather than
-  only returning API process health.
+- `/ready` does not check S3 or the workers. A deploy checks the workers
+  separately, by watching for restarts.
 
 ## AWS deployment
 

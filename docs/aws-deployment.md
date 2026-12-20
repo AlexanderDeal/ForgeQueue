@@ -443,5 +443,5 @@ Not tested:
   disk, which is deleted with the instance.
 - Dependency versions are not locked, so building the same commit later can
   install different versions. A published image does not change.
-- `/health` reports only that the API process is running. It does not check
-  PostgreSQL or Redis.
+- `/ready` checks PostgreSQL and Redis but not S3. The AWS tests above ran
+  before `/ready` existed, when deploys checked only `/health`.

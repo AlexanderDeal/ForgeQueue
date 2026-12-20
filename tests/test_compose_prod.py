@@ -96,3 +96,10 @@ def test_workers_get_time_to_finish_their_job_on_a_deploy(
     # Docker kills a container 10 seconds after asking it to stop. After 60,
     # another worker may take over the job, so waiting longer gains nothing.
     assert compose["services"]["worker"]["stop_grace_period"] == "60s"
+
+
+def test_docker_waits_for_the_api_to_reach_its_dependencies(
+    compose: dict[str, Any],
+) -> None:
+    (command,) = [part for part in compose["services"]["api"]["healthcheck"]["test"] if "http" in part]
+    assert "http://localhost:8000/ready" in command
