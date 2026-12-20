@@ -17,6 +17,17 @@ class QueueMessage:
     attempt: int = 0
 
 
+@dataclass(frozen=True)
+class QueueStats:
+    # None when Redis cannot work out the backlog, which happens only after
+    # entries are deleted from the main stream or its ID is moved by hand.
+    waiting: int | None
+    in_progress: int
+    oldest_waiting_seconds: float
+    dead_letters: int
+    active_workers: int
+
+
 class MalformedMessageError(Exception):
     """A delivered stream entry that cannot be turned into a QueueMessage.
 
@@ -219,6 +230,47 @@ class RedisJobQueue:
 
     def discard_dead_letter(self, dead_letter_id: str) -> bool:
         return self._client.xdel(self._dead_letter_stream, dead_letter_id) == 1
+
+    def stats(self, active_within_ms: int = 60_000) -> QueueStats:
+        """Read the queue's numbers for monitoring.
+
+        The stream's length is not the backlog: acknowledged entries stay in
+        the stream. The consumer group tracks the real numbers. Its lag is
+        how many entries no worker has read yet, and its pending count is how
+        many were read but not yet acknowledged.
+
+        A worker counts as active if it read from the queue within
+        active_within_ms. Idle workers poll every few seconds, but one
+        sleeping before a retry can be quiet for up to 30 seconds.
+        """
+        pipeline = self._client.pipeline(transaction=False)
+        pipeline.xinfo_groups(self._stream)
+        pipeline.xinfo_consumers(self._stream, self._group)
+        pipeline.xlen(self._dead_letter_stream)
+        # Redis's clock, not this machine's, so the age is right even if
+        # the two clocks disagree.
+        pipeline.time()
+        groups, consumers, dead_letters, (seconds, microseconds) = pipeline.execute()
+        group = next(g for g in groups if g["name"] == self._group)
+
+        # The oldest entry after the group's last-delivered ID is the oldest
+        # one no worker has read. Stream IDs start with a millisecond time.
+        oldest = self._client.xrange(
+            self._stream, min=f"({group['last-delivered-id']}", max="+", count=1
+        )
+        oldest_waiting_seconds = 0.0
+        if oldest:
+            added_ms = _stream_id_key(str(oldest[0][0]))[0]
+            now_ms = seconds * 1000 + microseconds / 1000
+            oldest_waiting_seconds = max(now_ms - added_ms, 0) / 1000
+
+        return QueueStats(
+            waiting=group["lag"],
+            in_progress=int(group["pending"]),
+            oldest_waiting_seconds=oldest_waiting_seconds,
+            dead_letters=int(dead_letters),
+            active_workers=sum(1 for c in consumers if c["idle"] < active_within_ms),
+        )
 
 
 def _stream_id_key(entry_id: str) -> tuple[int, int]:
