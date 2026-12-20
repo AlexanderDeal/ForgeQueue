@@ -40,6 +40,8 @@ S3 bucket. The file picker is cut from the recording.*
   stack on one EC2 instance, with an IAM role instead of stored AWS keys
 - Continuous deployment from GitHub Actions to AWS without stored AWS keys, with
   a health check and automatic rollback
+- Prometheus metrics for queue depth, job timings, failures and retries, plus
+  separate liveness and readiness checks ([details](docs/observability.md))
 - An end-to-end concurrency benchmark
 
 ## Architecture
@@ -115,6 +117,7 @@ Then open:
 - Interactive API documentation: <http://127.0.0.1:8000/docs>
 - Health check: <http://127.0.0.1:8000/health>
 - Readiness check: <http://127.0.0.1:8000/ready>
+- Prometheus metrics: <http://127.0.0.1:8000/metrics>
 
 Compose starts PostgreSQL and Redis, applies Alembic migrations, launches the
 API, and starts two worker replicas. PostgreSQL, Redis, and media data use named
@@ -142,6 +145,7 @@ docker compose down -v
 | --- | --- | --- |
 | `GET` | `/health` | Check that the API process is running |
 | `GET` | `/ready` | Check that the API can reach PostgreSQL and Redis (503 if not) |
+| `GET` | `/metrics` | Queue and job metrics in Prometheus format |
 | `POST` | `/jobs` | Validate an image and enqueue a job |
 | `GET` | `/jobs/{job_id}` | Read the current job status |
 | `GET` | `/jobs/{job_id}/result` | Download a completed thumbnail |
