@@ -38,6 +38,8 @@ S3 bucket. The file picker is cut from the recording.*
   use moto, a local fake of S3; the AWS deployment was checked against real S3
 - A CloudFormation template and [guide](docs/aws-deployment.md) for running the
   stack on one EC2 instance, with an IAM role instead of stored AWS keys
+- Continuous deployment from GitHub Actions to AWS without stored AWS keys, with
+  a health check and automatic rollback
 - An end-to-end concurrency benchmark
 
 ## Architecture
@@ -340,8 +342,15 @@ bucket and an IAM role. The instance runs `compose.prod.yaml`. It reads and
 writes media with the role's temporary credentials, accepts HTTP from one IP
 address, and is managed through AWS Systems Manager instead of SSH.
 
-This was deployed and tested in `us-east-2` on 2026-12-19, then torn down to
-stop the cost, so there is no live copy. Running it costs about $17.51 per
+Each push to `main` that passes CI deploys the tested image by its digest.
+GitHub signs in to AWS with a short-lived token and can run only one fixed
+command on the server. In a test on AWS, a release that was broken on purpose
+passed CI, failed on the server, and was rolled back automatically. All 263
+uploads accepted during that test were completed. With one server, a deploy
+pauses uploads for about 10 seconds.
+
+This was deployed and tested in `us-east-2` on 2026-12-19 and 2026-12-20 (UTC),
+then torn down to stop the cost, so there is no live copy. Running it costs about $17.51 per
 month at on-demand prices, or about $5.25 while the `t4g.small` free trial
 applies. Nothing in this repository creates AWS resources unless you run the
 commands in the [deployment guide](docs/aws-deployment.md), which covers cost,

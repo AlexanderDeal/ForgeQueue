@@ -6,8 +6,9 @@ infrastructure, and [`compose.prod.yaml`](../compose.prod.yaml) runs the
 application on it. This guide covers cost, setup, deployment, daily
 operations and teardown.
 
-The design was deployed and tested on 2026-12-19 in `us-east-2`, then torn
-down the same day to stop the cost. No live copy is running.
+The design was deployed and tested twice in `us-east-2`, on 2026-12-19 by hand
+and on 2026-12-20 (UTC) from GitHub Actions, and torn down each time to stop
+the cost. No live copy is running.
 [What was tested](#what-was-tested) separates what was run from what was not.
 
 ## Architecture
@@ -25,6 +26,8 @@ flowchart LR
     Workers -->|Read uploads, store results| S3
     Browser -->|Presigned URL, 5 minutes| S3
     Operator[Operator in CloudShell] -->|Systems Manager| EC2
+    GitHub[GitHub Actions on main] -->|Systems Manager, one fixed command| EC2
+    Registry[(GitHub registry)] -->|Image, by digest| EC2
 ```
 
 | Decision | Why | What it gives up |
@@ -158,53 +161,56 @@ ready, not only that the instance was launched.
 The bootstrap does not start the application. Keeping the two apart means a
 new version can be deployed without replacing the server.
 
+## Connect GitHub Actions
+
+Do this once. It costs nothing, and it can stay when the server is deleted. It
+creates the role that lets `main` of one repository deploy without a stored AWS
+key. The numeric IDs are part of GitHub's identity format, so a different
+account that later takes the same name is not trusted.
+
+```bash
+OWNER=AlexanderDeal
+REPO=ForgeQueue
+OWNER_ID=$(curl -fsS "https://api.github.com/repos/$OWNER/$REPO" | jq .owner.id)
+REPO_ID=$(curl -fsS "https://api.github.com/repos/$OWNER/$REPO" | jq .id)
+
+aws cloudformation create-stack --stack-name forgequeue-github \
+  --template-body file://infra/forgequeue-github.yaml \
+  --capabilities CAPABILITY_IAM \
+  --tags Key=Project,Value=forgequeue \
+  --parameters \
+    ParameterKey=GitHubOwner,ParameterValue="$OWNER" \
+    ParameterKey=GitHubOwnerId,ParameterValue="$OWNER_ID" \
+    ParameterKey=GitHubRepository,ParameterValue="$REPO" \
+    ParameterKey=GitHubRepositoryId,ParameterValue="$REPO_ID"
+aws cloudformation wait stack-create-complete --stack-name forgequeue-github
+aws cloudformation describe-stacks --stack-name forgequeue-github \
+  --query 'Stacks[0].Outputs[0].OutputValue' --output text
+```
+
+Save the printed role address in the GitHub repository settings, under
+**Secrets and variables**, **Actions**, as a secret named `AWS_DEPLOY_ROLE_ARN`.
+It is not a password. It is a secret only to keep the AWS account number out of
+public logs.
+
+A fork must also use its own repository address in `infra/forgequeue.yaml` and
+its own image name in `deploy/deploy.sh` and `.github/workflows/ci.yml`.
+
 ## Deploy or update the application
 
-Use the full or short hash of a pushed commit that passed CI. Naming a commit
-instead of a branch makes it clear which code is running.
+Every push to `main` that passes CI also deploys:
 
-```bash
-COMMIT=1e8ec43   # replace with the commit to deploy
+1. GitHub signs an identity token for the run, and AWS exchanges it for
+   credentials that last at most an hour.
+2. The `deploy` job runs one fixed command on the server, the
+   `forgequeue-deploy` document in `infra/forgequeue.yaml`. It accepts a commit
+   and an image digest, and refuses a commit that is not on `main`.
+3. `deploy/deploy.sh` on the server downloads the image, migrates the database,
+   switches, and checks the API and workers. If the new version is unhealthy, it
+   restores the last healthy one and the job fails.
 
-INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name forgequeue \
-  --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
-BUCKET=$(aws cloudformation describe-stacks --stack-name forgequeue \
-  --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text)
-
-cat > deploy.json <<EOF
-{"commands": [
-  "set -eu",
-  "[ -d /opt/forgequeue ] || git clone -q https://github.com/AlexanderDeal/ForgeQueue.git /opt/forgequeue",
-  "cd /opt/forgequeue",
-  "git fetch -q origin",
-  "git checkout -q $COMMIT",
-  "[ -f .env ] || deploy/create-env.sh $BUCKET $AWS_REGION",
-  "docker compose -f compose.prod.yaml up -d --build > /var/log/forgequeue-deploy.log 2>&1 || { tail -n 40 /var/log/forgequeue-deploy.log; exit 1; }",
-  "sleep 20",
-  "git log --oneline -1",
-  "ls -l .env",
-  "docker compose -f compose.prod.yaml ps",
-  "curl -fsS http://localhost/health"
-]}
-EOF
-
-COMMAND_ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
-  --document-name AWS-RunShellScript --comment "deploy $COMMIT" \
-  --parameters file://deploy.json --query Command.CommandId --output text)
-echo "$COMMAND_ID"
-```
-
-A command ID means AWS accepted the request, not that the deployment worked.
-The first deployment took 66 seconds. Read the result:
-
-```bash
-aws ssm get-command-invocation --command-id "$COMMAND_ID" \
-  --instance-id "$INSTANCE_ID" \
-  --query '[Status, StandardOutputContent, StandardErrorContent]' --output text
-```
-
-Success shows the status `Success`, five running containers, and
-`{"status":"ok"}`. If it shows `InProgress`, wait and run it again.
+Without a `forgequeue` stack the job skips. After creating a new server, open the
+last run on `main` in GitHub and re-run its `deploy` job.
 
 The first deployment creates the database password on the server, in `.env`
 with mode 600. Later deployments keep that file, because the database volume
@@ -218,34 +224,40 @@ aws cloudformation describe-stacks --stack-name forgequeue \
   --query "Stacks[0].Outputs[?OutputKey=='AppUrl'].OutputValue" --output text
 ```
 
-To roll back, deploy an earlier commit. That changes the code only. It does
-not undo database migrations, and it fails if a newer commit has already
-migrated the database, because the earlier code does not know that revision.
-In that case, fix the problem in a new commit instead.
+What to expect:
 
-### Deploy automatically from GitHub
+- **A pause of about 10 seconds.** There is one server, so uploads are refused
+  while the API is replaced. Jobs that were already accepted are kept.
+- **A rollback does not undo migrations.** Each migration must also work with
+  the version before it.
+- **An older commit cannot always be deployed.** It fails safely if a newer
+  commit has already migrated the database. Fix the problem in a new commit
+  instead.
+- **Anyone who can push to `main` can deploy.**
 
-Every push to `main` that passes CI also runs a `deploy` job:
+### Deploy by hand
 
-1. GitHub signs an identity token for the run, and AWS exchanges it for
-   credentials that last at most an hour. No AWS key is stored. Only `main` of
-   this repository is trusted, through the role in
-   `infra/forgequeue-github.yaml`.
-2. The job runs one fixed command on the server, the `forgequeue-deploy`
-   document in `infra/forgequeue.yaml`. It accepts a commit and an image digest,
-   and refuses a commit that is not on `main`.
-3. `deploy/deploy.sh` on the server downloads the image, migrates the database,
-   switches, and checks the API and workers. If the new version is unhealthy, it
-   restores the last healthy one and the job fails.
+This runs the same command without GitHub. `DIGEST` is shown on the summary page
+of the commit's CI run, after `Published`.
 
-Without a `forgequeue` stack the job skips. The job output is public, so
-application logs stay on the server in `/opt/forgequeue/.deploy.log`.
+```bash
+COMMIT=full-40-character-commit-hash
+DIGEST=sha256:the-digest-from-that-run
 
-There is one server, so each deploy has a few seconds of downtime. A rollback
-does not undo migrations, so each one must also work with the version before it.
+INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name forgequeue \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
+COMMAND_ID=$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
+  --document-name forgequeue-deploy \
+  --parameters "{\"Commit\":[\"$COMMIT\"],\"Digest\":[\"$DIGEST\"]}" \
+  --query Command.CommandId --output text)
 
-Status: tested end to end against a local server in a container. It has not yet
-deployed to AWS.
+aws ssm get-command-invocation --command-id "$COMMAND_ID" \
+  --instance-id "$INSTANCE_ID" \
+  --query '[Status, StandardOutputContent, StandardErrorContent]' --output text
+```
+
+A command ID means AWS accepted the request, not that the deployment worked. If
+the last command shows `InProgress`, wait and run it again.
 
 ## Operate
 
@@ -310,7 +322,8 @@ docker compose -f compose.prod.yaml exec api python -m app.dlq list
 
 Container logs are capped at three 10 MB files each. The bootstrap log is
 `/var/log/cloud-init-output.log`, and the last deployment's log is
-`/var/log/forgequeue-deploy.log`.
+`/opt/forgequeue/.deploy.log`. GitHub shows only short messages, because its logs
+are public.
 
 ### Troubleshooting
 
@@ -319,12 +332,13 @@ Container logs are capped at three 10 MB files each. The bootstrap log is
 | The page times out | Your IP address changed | [Change the allowed IP](#change-the-allowed-ip-address) |
 | A result link returns 403 | The presigned URL is over 5 minutes old | Open the result from the dashboard again |
 | The stack rolls back on `AppInstance` | The bootstrap failed or took over 15 minutes | Create it with `--disable-rollback`, read the bootstrap log, then delete it |
-| A command ends as `Failed` with `AccessDenied` | The caller was refused, not the instance | Send it from CloudShell, as described below |
+| The `deploy` job fails | The message says whether the server rolled back | Read `.deploy.log` on the server |
+| `AccessDenied` or an invalid token through an AI connector | The caller was refused, not the instance | Run the command from CloudShell, as described below |
 
-During this deployment, commands sent through the AWS MCP server, a connector
-for AI tools, were accepted and then ended with `AccessDenied`. The same kind
-of command sent from CloudShell in the same account succeeded. The cause was
-not found.
+Some requests sent through the AWS MCP server, a connector for AI tools, were
+accepted and then refused by AWS: running commands on the server, and creating
+and deleting the stack on 2026-12-20. The same operations worked from CloudShell
+in the same account. The cause was not found.
 
 ## Tear down
 
@@ -359,11 +373,37 @@ anything you want to keep first.
    aws cloudformation describe-stacks --stack-name forgequeue
    ```
 
-Keep the budget. It costs nothing and covers the whole account.
+Keep the budget and the `forgequeue-github` stack. They cost nothing. Without a
+server, the `deploy` job skips.
 
 ## What was tested
 
-Tested on the real deployment on 2026-12-19, at commit `1e8ec43`:
+### Deploying from GitHub Actions, 2026-12-20 (UTC)
+
+Pictures were uploaded from one home computer about twice a second during the
+last three deployments:
+
+| Deployment | Result | `deploy` job | Longest pause | Uploads completed |
+| --- | --- | ---: | ---: | ---: |
+| First, on an empty server (`ad87f04`) | Healthy | 58 s | Not measured | Not measured |
+| Update (`230db44`) | Healthy | 48 s | 10.1 s | 281 of 281 |
+| Broken on purpose (`5edba2a`) | Failed and rolled back | 60 s | 23.5 s | 263 of 263 |
+| Revert (`f89bc07`) | Healthy | 50 s | 12.2 s | 278 of 278 |
+
+The broken version passed every check in CI and refused to start only on real
+AWS. "Uploads completed" counts the uploads the API accepted. It refused some
+during each pause.
+
+Also tested on GitHub: AWS accepted the sign-in from `main` and refused it from
+another branch.
+
+Tested only on a local server in a container, not on AWS: a crashing worker, a
+failing migration, a rollback after a successful migration, two deployments at
+once, a reboot after a rollback, and a commit that is not on `main`.
+
+### The first deployment, by hand, 2026-12-19
+
+At commit `1e8ec43`, with the image built on the server:
 
 | Check | Result |
 | --- | --- |
@@ -384,13 +424,14 @@ Tested on the real deployment on 2026-12-19, at commit `1e8ec43`:
 
 Not tested:
 
-- **Setup and teardown commands as written here.** The same operations were
-  run with the same settings, but through the AWS API rather than by pasting
-  these commands or using the S3 console.
-- **An update to a newer commit.** Only the first deployment was run.
+- **Every command as written here.** Creating and deleting the application stack
+  was run from CloudShell. The GitHub role, budget and lookups were created with
+  the same settings through the AWS API. Deploying by hand with
+  `forgequeue-deploy` was not run.
 - **Applying an IP address change.** It was previewed, not executed.
-- **Load.** The benchmark figures in the README are from a development
-  machine, not from this instance.
+- **Heavy load.** The deployments above had about two uploads a second. The
+  benchmark figures in the README are from a development machine, not from this
+  instance.
 
 ## Known limits
 
@@ -400,7 +441,7 @@ Not tested:
   port 80 to everyone.
 - There are no database backups. PostgreSQL and Redis live on the instance's
   disk, which is deleted with the instance.
-- The image is built on the instance, and dependency versions are not locked,
-  so building the same commit later can install different versions.
+- Dependency versions are not locked, so building the same commit later can
+  install different versions. A published image does not change.
 - `/health` reports only that the API process is running. It does not check
   PostgreSQL or Redis.
