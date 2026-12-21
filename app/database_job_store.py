@@ -61,6 +61,36 @@ def _abandon_open_attempts(job_id: UUID, abandoned_at: datetime):
     )
 
 
+def _save_job(session: Session, job: Job) -> None:
+    record = job_to_record(job)
+    existing = session.get(JobRecord, job.id)
+    if existing is None:
+        raise KeyError(job.id)
+
+    existing.status = record.status
+    existing.input_key = record.input_key
+    existing.output_key = record.output_key
+    existing.error = record.error
+    existing.created_at = record.created_at
+    existing.updated_at = record.updated_at
+
+
+def _finish_attempt(
+    session: Session,
+    job_id: UUID,
+    attempt_number: int,
+    outcome: AttemptOutcome,
+    finished_at: datetime,
+    error: str | None,
+) -> None:
+    record = session.get(JobAttemptRecord, (job_id, attempt_number))
+    if record is None:
+        raise KeyError((job_id, attempt_number))
+    record.outcome = outcome.value
+    record.finished_at = finished_at
+    record.error = error
+
+
 class DatabaseJobStore:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
@@ -80,20 +110,9 @@ class DatabaseJobStore:
             return record_to_job(record)
 
     def update_job(self, job: Job) -> None:
-        record = job_to_record(job)
-
         with Session(self._engine) as session:
             with session.begin():
-                existing = session.get(JobRecord, job.id)
-                if existing is None:
-                    raise KeyError(job.id)
-
-                existing.status = record.status
-                existing.input_key = record.input_key
-                existing.output_key = record.output_key
-                existing.error = record.error
-                existing.created_at = record.created_at
-                existing.updated_at = record.updated_at
+                _save_job(session, job)
 
     def start_attempt(self, job_id: UUID, worker: str, started_at: datetime) -> JobAttempt:
         with Session(self._engine) as session:
@@ -134,12 +153,21 @@ class DatabaseJobStore:
     ) -> None:
         with Session(self._engine) as session:
             with session.begin():
-                record = session.get(JobAttemptRecord, (job_id, attempt_number))
-                if record is None:
-                    raise KeyError((job_id, attempt_number))
-                record.outcome = outcome.value
-                record.finished_at = finished_at
-                record.error = error
+                _finish_attempt(session, job_id, attempt_number, outcome, finished_at, error)
+
+    def update_job_and_finish_attempt(
+        self,
+        job: Job,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> None:
+        # One transaction: a KeyError or a crash before commit rolls back both.
+        with Session(self._engine) as session:
+            with session.begin():
+                _save_job(session, job)
+                _finish_attempt(session, job.id, attempt_number, outcome, finished_at, error)
 
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
         with Session(self._engine) as session:

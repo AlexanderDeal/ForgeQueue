@@ -38,6 +38,22 @@ class JobStoreProtocol(Protocol):
         """Record an attempt's outcome. Raises KeyError if it does not exist."""
         ...
 
+    def update_job_and_finish_attempt(
+        self,
+        job: Job,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> None:
+        """Save the job and record its attempt's outcome together.
+
+        Both happen or neither does, so a crash can never leave a finished
+        job with its attempt still open. Raises KeyError, changing nothing,
+        if either does not exist.
+        """
+        ...
+
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
         """Return the job's attempts ordered by attempt number."""
         ...
@@ -94,6 +110,22 @@ class JobStore:
                 )
                 return
         raise KeyError((job_id, attempt_number))
+
+    def update_job_and_finish_attempt(
+        self,
+        job: Job,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> None:
+        # Check both first, so a failure changes nothing.
+        if job.id not in self._jobs:
+            raise KeyError(job.id)
+        if not any(a.attempt_number == attempt_number for a in self._attempts.get(job.id, [])):
+            raise KeyError((job.id, attempt_number))
+        self.update_job(job)
+        self.finish_attempt(job.id, attempt_number, outcome, finished_at, error)
 
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
         return [replace(attempt) for attempt in self._attempts.get(job_id, [])]

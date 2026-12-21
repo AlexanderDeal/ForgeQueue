@@ -143,6 +143,31 @@ def test_attempts_are_recorded_through_service(tmp_path: Path) -> None:
     assert recorded.finished_at >= recorded.started_at
 
 
+def test_process_job_closes_its_attempt_when_it_finishes(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    storage = LocalMediaStorage(tmp_path)
+    save_image(tmp_path, "uploads/good.png")
+    good = service.queue_job(service.create_job("uploads/good.png").id)
+    missing = service.queue_job(service.create_job("uploads/missing.png").id)
+
+    completed = service.process_job(
+        good.id, storage, "results/good.png", (200, 200),
+        attempt=service.start_attempt(good.id, "worker-a"),
+    )
+    with pytest.raises(Exception):
+        service.process_job(
+            missing.id, storage, "results/missing.png", (200, 200),
+            attempt=service.start_attempt(missing.id, "worker-a"),
+        )
+
+    assert completed.status is JobStatus.COMPLETED
+    [succeeded] = service.get_attempts(good.id)
+    assert succeeded.outcome is AttemptOutcome.SUCCEEDED
+    [failed] = service.get_attempts(missing.id)
+    assert failed.outcome is AttemptOutcome.FAILED
+    assert failed.error == service.get_job(missing.id).error
+
+
 def test_reset_to_queued_does_not_resurrect_dead_lettered_job(tmp_path: Path) -> None:
     service = JobService(JobStore())
     job = service.queue_job(service.create_job(tmp_path / "input.png").id)

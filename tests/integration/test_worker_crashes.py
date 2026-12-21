@@ -168,15 +168,7 @@ def harness(clean_postgres: Engine, redis: Redis, redis_url: str, tmp_path: Path
         ("after_upload", ["ABANDONED", "SUCCEEDED"]),
         # The crashed worker did all the work and marked the job COMPLETED.
         # Its attempt should say so.
-        pytest.param(
-            "after_complete",
-            ["SUCCEEDED"],
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="Known bug: the job is completed and its attempt closed in "
-                "separate transactions, so the attempt stays open forever",
-            ),
-        ),
+        ("after_complete", ["SUCCEEDED"]),
         ("before_ack", ["SUCCEEDED"]),
         ("during_backoff", ["FAILED", "SUCCEEDED"]),
         ("after_retry_enqueue", ["FAILED", "SUCCEEDED"]),

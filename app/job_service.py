@@ -125,8 +125,13 @@ class JobService:
         storage: MediaStorage,
         output_key: str,
         max_size: tuple[int, int],
+        attempt: JobAttempt | None = None,
     ) -> Job:
         """Download the input, make the thumbnail, and upload the result.
+
+        If attempt is given, the job's final state and the attempt's outcome
+        are saved in one transaction, so a crash cannot leave a COMPLETED
+        job with its attempt still open.
 
         Each attempt works in its own temporary directory, removed afterwards
         whether or not it succeeds. The result is uploaded before the job is
@@ -154,12 +159,26 @@ class JobService:
             # supersedes; every failure is still in the attempt history.
             job.error = None
             job.transition_to(new_status=JobStatus.COMPLETED)
-            self._store.update_job(job)
+            self._save_result(job, attempt, AttemptOutcome.SUCCEEDED)
 
         except Exception as exc:
             job.error = str(exc)
             job.transition_to(new_status=JobStatus.FAILED)
-            self._store.update_job(job)
+            self._save_result(job, attempt, AttemptOutcome.FAILED)
             raise
 
         return job
+
+    def _save_result(
+        self, job: Job, attempt: JobAttempt | None, outcome: AttemptOutcome
+    ) -> None:
+        if attempt is None:
+            self._store.update_job(job)
+            return
+        self._store.update_job_and_finish_attempt(
+            job,
+            attempt.attempt_number,
+            outcome,
+            datetime.now(timezone.utc),
+            job.error if outcome is AttemptOutcome.FAILED else None,
+        )

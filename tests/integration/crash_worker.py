@@ -14,7 +14,7 @@ import sys
 import app.job_service as job_service
 import app.worker as worker
 from app.job_queue import RedisJobQueue
-from app.job_service import JobService
+from app.database_job_store import DatabaseJobStore
 from app.media_storage import LocalMediaStorage
 from app.models import AttemptOutcome
 
@@ -50,15 +50,14 @@ def install(point: str) -> None:
         # The thumbnail is stored, but the job is not marked COMPLETED.
         LocalMediaStorage.upload_file = after(LocalMediaStorage.upload_file)
     elif point == "after_complete":
-        # The job is COMPLETED, but its attempt is not yet closed.
-        original = JobService.finish_attempt
-
-        def finish_attempt(self, attempt, outcome, error=None):
-            if outcome is AttemptOutcome.SUCCEEDED:
-                die()
-            return original(self, attempt, outcome, error)
-
-        JobService.finish_attempt = finish_attempt
+        # Straight after the job is marked COMPLETED. Completing the job and
+        # closing its attempt were once two transactions, and a crash between
+        # them left the attempt open forever; they are now one, so this is
+        # the first moment after either is saved.
+        DatabaseJobStore.update_job_and_finish_attempt = after(
+            DatabaseJobStore.update_job_and_finish_attempt,
+            lambda self, job, number, outcome, *rest: outcome is AttemptOutcome.SUCCEEDED,
+        )
     elif point == "before_ack":
         # Everything is recorded, but Redis still has the message pending.
         RedisJobQueue.acknowledge = die

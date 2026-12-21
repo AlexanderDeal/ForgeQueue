@@ -171,3 +171,32 @@ def test_abandon_open_attempts_without_open_attempts_is_a_no_op(
     assert store.abandon_open_attempts(job.id, T0) == 0
     assert store.abandon_open_attempts(saved_job(store).id, T0) == 0
     assert store.list_attempts(job.id)[0].outcome is AttemptOutcome.SUCCEEDED
+
+
+def test_update_job_and_finish_attempt_saves_both(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+    job.output_key = "results/out.png"
+
+    store.update_job_and_finish_attempt(
+        job, 1, AttemptOutcome.SUCCEEDED, T0 + timedelta(seconds=1)
+    )
+
+    assert store.get(job.id).output_key == "results/out.png"
+    [attempt] = store.list_attempts(job.id)
+    assert attempt.outcome is AttemptOutcome.SUCCEEDED
+    assert as_utc(attempt.finished_at) == T0 + timedelta(seconds=1)
+
+
+def test_update_job_and_finish_attempt_changes_nothing_if_either_fails(
+    store: JobStoreProtocol,
+) -> None:
+    # One transaction: a crash or error can never leave the job saved and
+    # its attempt still open.
+    job = saved_job(store)
+    stored = Job(id=job.id, input_key=job.input_key, output_key="results/out.png")
+
+    with pytest.raises(KeyError):
+        store.update_job_and_finish_attempt(stored, 1, AttemptOutcome.SUCCEEDED, T0)
+
+    assert store.get(job.id).output_key is None

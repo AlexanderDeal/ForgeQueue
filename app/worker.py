@@ -134,7 +134,7 @@ def handle_message(
 
     try:
         output_key = output_key_for(job.input_key, job.id)
-        service.process_job(job.id, storage, output_key, THUMBNAIL_SIZE)
+        service.process_job(job.id, storage, output_key, THUMBNAIL_SIZE, attempt=attempt)
     except Exception as exc:
         logger.exception(
             "job_failed job_id=%s attempt=%s attempt_number=%s",
@@ -142,6 +142,9 @@ def handle_message(
             message.attempt + 1,
             attempt.attempt_number,
         )
+        # process_job has usually recorded the failure already. This covers
+        # errors raised before it could, and rewrites the same outcome
+        # otherwise.
         service.finish_attempt(attempt, AttemptOutcome.FAILED, str(exc))
         settle_failed_attempt(
             message,
@@ -154,7 +157,8 @@ def handle_message(
         )
         return
 
-    service.finish_attempt(attempt, AttemptOutcome.SUCCEEDED)
+    # process_job closed the attempt as SUCCEEDED in the same transaction
+    # that marked the job COMPLETED.
     queue.acknowledge(message.message_id)
     logger.info(
         "job_completed job_id=%s attempt_number=%s", job.id, attempt.attempt_number
