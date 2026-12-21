@@ -127,6 +127,14 @@ def handle_message(
         )
         return
 
+    if service.attempts_used(job.id) >= max_attempts:
+        # Every allowed attempt has been made, but the worker that recorded
+        # the last failure died before dead-lettering the job.
+        attempts = tuple(service.get_attempts(job.id))
+        error = job.error or (attempts[-1].error if attempts else None) or "retries exhausted"
+        dead_letter_exhausted(message, service, queue, error, reason_for_final_attempt(attempts))
+        return
+
     # Failures in these two calls come from the job store, so they propagate
     # and leave the message pending rather than consuming a retry.
     job = service.reset_to_queued(job.id)
@@ -174,30 +182,44 @@ def settle_failed_attempt(
     reason: DeadLetterReason,
     sleep: Callable[[float], None],
 ) -> None:
-    # Reload the job: the attempt may have failed at any point, so its state
-    # in the store is the only reliable record of how far it got.
-    job = service.get_job(message.job_id)
-    if message.attempt + 1 < max_attempts:
-        service.reset_to_queued(job.id)
-        sleep(retry_delay_seconds(message.attempt))
-        queue.enqueue(job.id, message.attempt + 1)
+    # The count comes from the attempt rows, which survive a crash. The
+    # message's attempt number does not: a worker that dies before
+    # enqueueing the retry loses it.
+    used = service.attempts_used(message.job_id)
+    if used < max_attempts:
+        service.reset_to_queued(message.job_id)
+        sleep(retry_delay_seconds(used - 1))
+        # The attempt number in the message is informational only.
+        queue.enqueue(message.job_id, used)
         queue.acknowledge(message.message_id)
         return
 
-    # Retries are exhausted. PostgreSQL is updated before Redis: if the worker
-    # dies between the two, the message stays pending and the DEAD_LETTERED
-    # branch of handle_message finishes the move when it is reclaimed. The
-    # opposite order could leave a job FAILED with no message left to retry it.
+    dead_letter_exhausted(message, service, queue, error, reason)
+
+
+def dead_letter_exhausted(
+    message: QueueMessage,
+    service: JobService,
+    queue: JobQueueProtocol,
+    error: str,
+    reason: DeadLetterReason,
+) -> None:
+    # PostgreSQL is updated before Redis: if the worker dies between the two,
+    # the message stays pending and the DEAD_LETTERED branch of
+    # handle_message finishes the move when it is reclaimed. The opposite
+    # order could leave a job FAILED with no message left to retry it.
+    job = service.get_job(message.job_id)
     if job.status is not JobStatus.FAILED:
         job = service.fail_job(job.id, error)
     job = service.dead_letter_job(job.id)
+    attempts = tuple(service.get_attempts(job.id))
     logger.error(
         "job_dead_lettered job_id=%s reason=%s attempts=%s",
         job.id,
         reason.value,
-        message.attempt + 1,
+        service.attempts_used(job.id),
     )
-    dead_letter(queue, message, reason, job.error, tuple(service.get_attempts(job.id)))
+    dead_letter(queue, message, reason, job.error, attempts)
 
 
 def reason_for_final_attempt(attempts: tuple[JobAttempt, ...]) -> DeadLetterReason:

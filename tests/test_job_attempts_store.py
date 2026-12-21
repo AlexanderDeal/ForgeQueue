@@ -200,3 +200,12 @@ def test_update_job_and_finish_attempt_changes_nothing_if_either_fails(
         store.update_job_and_finish_attempt(stored, 1, AttemptOutcome.SUCCEEDED, T0)
 
     assert store.get(job.id).output_key is None
+
+
+def test_update_job_saves_where_the_current_retries_start(store: JobStoreProtocol) -> None:
+    job = saved_job(store)
+    job.replayed_after_attempt = 3
+
+    store.update_job(job)
+
+    assert store.get(job.id).replayed_after_attempt == 3

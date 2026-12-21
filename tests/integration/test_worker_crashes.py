@@ -185,23 +185,22 @@ def test_a_crash_at_any_step_still_completes_the_job_once(
     harness.assert_completed_once(job_id, outcomes)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Known bug: the retry count lives in the Redis message, so a crash "
-    "before the retry is enqueued loses it",
-)
-def test_crashes_during_retry_back_off_cannot_exceed_the_retry_limit(
-    harness: Harness,
+def test_a_crash_before_a_retry_is_enqueued_does_not_reset_the_retry_limit(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Two attempts allowed. Each crashing worker fails an attempt and dies
-    # before it can enqueue the retry.
+    # Two attempts allowed. The first worker fails attempt 1 and dies before
+    # it can enqueue the retry, which is what would have carried the count.
     job_id = harness.submit()
-    harness.crash("during_backoff", max_attempts=2, name="crasher-1")
-    harness.crash("during_backoff", max_attempts=2, name="crasher-2")
+    harness.crash("during_backoff", max_attempts=2)
 
+    # The worker that takes over fails every attempt too.
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected processing failure")
+
+    monkeypatch.setattr("app.job_service.create_thumbnail", fail)
     harness.recover(job_id, max_attempts=2)
 
-    # Both allowed attempts failed, so the job must be dead-lettered rather
+    # Attempt 2 was the last one allowed, so the job is dead-lettered rather
     # than given a third.
     assert harness.outcomes(job_id) == ["FAILED", "FAILED"]
     assert harness.service.get_job(job_id).status is JobStatus.DEAD_LETTERED

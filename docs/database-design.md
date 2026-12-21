@@ -19,6 +19,7 @@ The `jobs` table contains one row for each image-processing job.
 | `error` | `TEXT` | Yes | Processing or queue-publication error |
 | `created_at` | `TIMESTAMPTZ` | No | UTC job creation time |
 | `updated_at` | `TIMESTAMPTZ` | No | UTC time of the latest state change |
+| `replayed_after_attempt` | `INTEGER` | No | Highest attempt number before the last replay; later attempts count toward the retry limit. Default 0 |
 
 The schema is managed by Alembic. Its status check constraint currently permits
 `PENDING`, `QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`, `RETRYING`, and
@@ -58,13 +59,17 @@ mid-attempt, the row stays open. The next attempt for that job closes it as
 Starting an attempt locks the job row with `SELECT ... FOR UPDATE`, which
 serializes concurrent starts for the same job.
 
-`attempt_number` is not the queue message's `attempt` field. The message field
-counts retries within the current retry budget; `attempt_number` keeps
-increasing for the lifetime of the job.
+`attempt_number` keeps increasing for the lifetime of the job. The retry limit
+counts only attempts numbered above `jobs.replayed_after_attempt`, which a
+replay sets to the job's highest attempt number. The queue message's `attempt`
+field is informational; a crash before a retry is enqueued would lose it.
 
-The attempt row and the job status are written in separate transactions, so
-a crash between them can briefly leave the two out of step. Closing that gap
-would require a unit of work spanning both writes.
+A job's final status (`COMPLETED` or `FAILED`) and its attempt's outcome are
+saved in one transaction. When they were separate, a worker killed between
+them left a completed job whose attempt stayed open forever, because a
+completed job is never processed again. Starting an attempt and marking the
+job `PROCESSING` are still separate writes, but a crash between them is
+harmless: the next delivery closes the open attempt as `ABANDONED`.
 
 ## Design decisions
 

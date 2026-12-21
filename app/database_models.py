@@ -26,6 +26,9 @@ class JobRecord(Base):
             "'FAILED', 'RETRYING', 'DEAD_LETTERED')",
             name="ck_jobs_status",
         ),
+        CheckConstraint(
+            "replayed_after_attempt >= 0", name="ck_jobs_replayed_after_attempt"
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
@@ -35,6 +38,9 @@ class JobRecord(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    replayed_after_attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
 
 class JobAttemptRecord(Base):

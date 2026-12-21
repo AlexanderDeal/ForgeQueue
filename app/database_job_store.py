@@ -18,6 +18,7 @@ def job_to_record(job: Job) -> JobRecord:
         error=job.error,
         created_at=job.created_at,
         updated_at=job.updated_at,
+        replayed_after_attempt=job.replayed_after_attempt,
     )
 
 
@@ -30,6 +31,7 @@ def record_to_job(record: JobRecord) -> Job:
         error=record.error,
         created_at=record.created_at,
         updated_at=record.updated_at,
+        replayed_after_attempt=record.replayed_after_attempt,
     )
 
 
@@ -73,6 +75,7 @@ def _save_job(session: Session, job: Job) -> None:
     existing.error = record.error
     existing.created_at = record.created_at
     existing.updated_at = record.updated_at
+    existing.replayed_after_attempt = record.replayed_after_attempt
 
 
 def _finish_attempt(

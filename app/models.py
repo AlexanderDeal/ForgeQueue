@@ -27,6 +27,9 @@ class Job:
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     output_key: str | None = None
     error: str | None = None
+    # Attempts numbered at or below this were made before the job's last
+    # replay and do not count toward the retry limit.
+    replayed_after_attempt: int = 0
 
     def transition_to(self, new_status: JobStatus) -> None:
         valid_transitions = {

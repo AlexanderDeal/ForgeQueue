@@ -109,6 +109,14 @@ def test_every_failed_attempt_is_recorded_with_its_error(
     ]
 
 
+def earlier_failed_attempts(service: JobService, job: Job, count: int) -> None:
+    # The database is the record of how many attempts a job has had; the
+    # attempt number in a message is only a hint.
+    for _ in range(count):
+        attempt = service.start_attempt(job.id, "earlier-worker")
+        service.finish_attempt(attempt, AttemptOutcome.FAILED, "earlier failure")
+
+
 def crashed_mid_attempt(service: JobService, job: Job) -> None:
     # Simulate a worker that started an attempt and died before finishing it.
     service.start_attempt(job.id, "crashed-worker")
@@ -154,6 +162,7 @@ def test_crash_on_final_attempt_dead_letters_as_repeated_crashes(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
     job = queued_job(service, valid_image(tmp_path))
+    earlier_failed_attempts(service, job, MAX_ATTEMPTS - 1)
     crashed_mid_attempt(service, job)
 
     handle(
@@ -171,7 +180,9 @@ def test_crash_on_final_attempt_dead_letters_as_repeated_crashes(
     assert entry.reason is DeadLetterReason.REPEATED_CRASHES
     assert entry.job_id == job.id
     assert entry.original_message_id == "m-1"
-    assert [a.outcome for a in entry.attempts] == [AttemptOutcome.ABANDONED]
+    assert [a.outcome for a in entry.attempts] == [AttemptOutcome.FAILED] * (
+        MAX_ATTEMPTS - 1
+    ) + [AttemptOutcome.ABANDONED]
     assert queue.messages == []
     assert queue.acknowledged == ["m-1"]
     assert sleep.calls == []
@@ -238,6 +249,7 @@ def test_failure_before_final_attempt_requeues_with_backoff(
     service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
 ) -> None:
     job = queued_job(service, "uploads/missing.png")
+    earlier_failed_attempts(service, job, 1)
 
     handle(QueueMessage("m-1", job.id, attempt=1), service, queue, tmp_path, sleep)
 
@@ -254,6 +266,7 @@ def test_failure_on_final_attempt_dead_letters_job(
 ) -> None:
     job = queued_job(service, "uploads/missing.png")
     final_attempt = MAX_ATTEMPTS - 1
+    earlier_failed_attempts(service, job, final_attempt)
 
     handle(
         QueueMessage("m-1", job.id, attempt=final_attempt),
@@ -273,7 +286,7 @@ def test_failure_on_final_attempt_dead_letters_job(
     assert entry.original_message_id == "m-1"
     assert entry.original_fields == {"job_id": str(job.id), "attempt": str(final_attempt)}
     assert [(a.attempt_number, a.outcome) for a in entry.attempts] == [
-        (1, AttemptOutcome.FAILED)
+        (number, AttemptOutcome.FAILED) for number in range(1, MAX_ATTEMPTS + 1)
     ]
     assert queue.messages == []
     assert queue.acknowledged == ["m-1"]
@@ -351,6 +364,7 @@ def test_failure_before_processing_starts_on_final_attempt_dead_letters_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     job = queued_job(service, valid_image(tmp_path))
+    earlier_failed_attempts(service, job, MAX_ATTEMPTS - 1)
     fail_before_processing(service, monkeypatch)
 
     handle(
@@ -589,6 +603,7 @@ def test_dead_letter_interrupted_after_database_update_completes_on_reclaim(
 ) -> None:
     queue = FailingDeadLetterQueue()
     job = queued_job(service, "uploads/missing.png")
+    earlier_failed_attempts(service, job, MAX_ATTEMPTS - 1)
     queue.enqueue(job.id, attempt=MAX_ATTEMPTS - 1)
     message = queue.dequeue("worker-1")
     assert message is not None
@@ -607,7 +622,8 @@ def test_dead_letter_interrupted_after_database_update_completes_on_reclaim(
     [entry] = queue.dead_letters
     assert entry.reason is DeadLetterReason.MAX_ATTEMPTS_EXCEEDED
     assert queue.pending == {}
-    assert len(service.get_attempts(job.id)) == 1
+    # Finishing the move records no further attempt.
+    assert len(service.get_attempts(job.id)) == MAX_ATTEMPTS
 
 
 
@@ -704,3 +720,55 @@ def test_missing_s3_input_is_recorded_and_retried(
     assert attempt.error == "Media not found: uploads/missing.png"
     assert service.get_job(job.id).status is JobStatus.QUEUED
     assert [(m.job_id, m.attempt) for m in queue.messages] == [(job.id, 1)]
+
+
+def test_the_database_count_decides_retries_not_the_message(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    # The message says this is the first attempt, but the job has already
+    # used all but one. That happens when a worker dies after recording a
+    # failure and before enqueueing the retry that would carry the count.
+    job = queued_job(service, "uploads/missing.png")
+    earlier_failed_attempts(service, job, MAX_ATTEMPTS - 1)
+
+    handle(QueueMessage("m-1", job.id, attempt=0), service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
+    assert len(service.get_attempts(job.id)) == MAX_ATTEMPTS
+    assert queue.messages == []
+    assert sleep.calls == []
+
+
+def test_a_job_out_of_attempts_is_dead_lettered_without_another_attempt(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    # Every allowed attempt failed, and the worker that recorded the last one
+    # died before dead-lettering it. The job is QUEUED and the message is
+    # redelivered.
+    job = queued_job(service, valid_image(tmp_path))
+    earlier_failed_attempts(service, job, MAX_ATTEMPTS)
+
+    handle(QueueMessage("m-1", job.id, attempt=0), service, queue, tmp_path, sleep)
+
+    job = service.get_job(job.id)
+    assert job.status is JobStatus.DEAD_LETTERED
+    assert job.error == "earlier failure"
+    assert len(service.get_attempts(job.id)) == MAX_ATTEMPTS
+    [entry] = queue.dead_letters
+    assert entry.reason is DeadLetterReason.MAX_ATTEMPTS_EXCEEDED
+    assert queue.acknowledged == ["m-1"]
+
+
+def test_a_replayed_job_gets_a_fresh_set_of_attempts(
+    service: JobService, queue: InMemoryJobQueue, sleep: RecordingSleep, tmp_path: Path
+) -> None:
+    job = queued_job(service, valid_image(tmp_path))
+    earlier_failed_attempts(service, job, MAX_ATTEMPTS)
+    service.fail_job(job.id, "earlier failure")
+    service.dead_letter_job(job.id)
+    service.replay_job(job.id)
+
+    handle(QueueMessage("m-1", job.id, attempt=0), service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.COMPLETED
+    assert [a.outcome for a in service.get_attempts(job.id)][-1] is AttemptOutcome.SUCCEEDED

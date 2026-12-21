@@ -10,6 +10,7 @@ def test_job_record_has_expected_columns():
         "error",
         "created_at",
         "updated_at",
+        "replayed_after_attempt",
     }
 
 

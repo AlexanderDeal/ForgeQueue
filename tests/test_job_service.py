@@ -255,3 +255,21 @@ def test_process_job_leaves_no_temporary_files(
         assert not input_exists
 
     assert list(work_dir.iterdir()) == []
+
+
+def test_only_attempts_since_the_last_replay_count_toward_the_limit(tmp_path: Path) -> None:
+    service = JobService(JobStore())
+    job = service.queue_job(service.create_job("uploads/input.png").id)
+    for _ in range(3):
+        attempt = service.start_attempt(job.id, "worker-a")
+        service.finish_attempt(attempt, AttemptOutcome.FAILED, "boom")
+    assert service.attempts_used(job.id) == 3
+
+    service.fail_job(job.id, "boom")
+    service.dead_letter_job(job.id)
+    service.replay_job(job.id)
+    assert service.attempts_used(job.id) == 0
+
+    service.start_attempt(job.id, "worker-a")
+    assert service.attempts_used(job.id) == 1
+    assert len(service.get_attempts(job.id)) == 4

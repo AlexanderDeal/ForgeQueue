@@ -88,9 +88,12 @@ PENDING -> QUEUED -> PROCESSING -> COMPLETED
 
 Every processing attempt is recorded in PostgreSQL before work begins. A
 failed attempt is retried with exponential backoff until
-`FORGEQUEUE_MAX_ATTEMPTS` (default 3) is reached. A worker that dies
-mid-attempt leaves its attempt open; the next delivery marks it `ABANDONED`
-and counts it against the same budget. When the budget is used up, the job
+`FORGEQUEUE_MAX_ATTEMPTS` (default 3) is reached. Attempts are counted from
+those PostgreSQL rows, not from the queue message, so a crash cannot reset the
+count. A worker that dies mid-attempt leaves its attempt open; the next
+delivery marks it `ABANDONED` and counts it against the same budget. A job's
+final status and its attempt's outcome are saved in one transaction. When the
+budget is used up, the job
 becomes `DEAD_LETTERED` and its message moves to the dead-letter stream with
 the error and attempt history. Messages for missing jobs and unparseable
 messages go straight to the dead-letter stream, since retrying cannot help.

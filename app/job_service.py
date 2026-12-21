@@ -93,6 +93,20 @@ class JobService:
     def get_attempts(self, job_id: UUID) -> list[JobAttempt]:
         return self._store.list_attempts(job_id)
 
+    def attempts_used(self, job_id: UUID) -> int:
+        """Attempts that count toward the retry limit: all since the last replay.
+
+        This, not the attempt number carried in a queue message, decides
+        whether a job may be retried. The message is lost if a worker dies
+        before enqueueing a retry; the attempt rows are not.
+        """
+        job = self.get_job(job_id)
+        return sum(
+            1
+            for attempt in self._store.list_attempts(job_id)
+            if attempt.attempt_number > job.replayed_after_attempt
+        )
+
     def abandon_open_attempts(self, job_id: UUID) -> int:
         """Close attempts left open by a worker that died. Returns how many."""
         return self._store.abandon_open_attempts(job_id, datetime.now(timezone.utc))
@@ -116,6 +130,10 @@ class JobService:
             raise InvalidJobTransitionError(job.status, JobStatus.QUEUED)
         job.transition_to(JobStatus.QUEUED)
         job.error = None
+        # A fresh set of attempts: earlier ones no longer count.
+        job.replayed_after_attempt = max(
+            (a.attempt_number for a in self._store.list_attempts(job_id)), default=0
+        )
         self._store.update_job(job)
         return job
 

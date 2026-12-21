@@ -21,22 +21,32 @@ crashed the same way.
 
 ## Retry budget and crash detection
 
-Each queue message carries an `attempt` counter. A failed attempt re-enqueues
-the job with `attempt + 1` after an exponential backoff of
-`min(2^attempt, 30)` seconds. When `attempt + 1` reaches
-`FORGEQUEUE_MAX_ATTEMPTS` (default 3), the job is dead-lettered instead.
-
 Every attempt is recorded in the `job_attempts` table before processing
-begins. If a worker dies mid-attempt, its row stays open. When the job is
-delivered again, the receiving worker closes the open row as `ABANDONED` and
-treats the crash as one used attempt, exactly like a recorded failure. This
-design has two useful properties:
+begins, and the budget is counted from those rows. After a failed attempt
+that leaves `n` attempts used, the worker re-enqueues the job after an
+exponential backoff of `min(2^(n-1), 30)` seconds. When `n` reaches
+`FORGEQUEUE_MAX_ATTEMPTS` (default 3), the job is dead-lettered instead. A
+worker also checks the count before starting an attempt, so a job whose last
+allowed attempt failed just before its worker died is dead-lettered rather
+than tried again.
 
-- The budget lives in the message, so a replay, which enqueues a new message
-  with `attempt` 0, starts with a fresh budget automatically.
-- A PostgreSQL outage records no attempts, so it consumes no budget. Healthy
-  jobs are not dead-lettered just because the database was briefly down.
+If a worker dies mid-attempt, its row stays open. When the job is delivered
+again, the receiving worker closes the open row as `ABANDONED` and treats the
+crash as one used attempt, exactly like a recorded failure.
 
+The count once lived in the queue message's `attempt` field. A worker that
+recorded a failure and then died during the backoff, before enqueueing the
+retry, lost the count: the redelivered original message still said attempt 0,
+so the job could be tried more times than allowed. A crash test showed 3
+attempts with a limit of 2. The message's `attempt` field is now only a hint
+for logs.
+
+A replay gives the job a fresh budget. Its old attempts stay in the history,
+so the job stores where the current budget starts
+(`jobs.replayed_after_attempt`), and only attempts after that count.
+
+A PostgreSQL outage records no attempts, so it consumes no budget. Healthy
+jobs are not dead-lettered just because the database was briefly down.
 Counting Redis deliveries instead (as SQS `maxReceiveCount` does) would also
 count redeliveries caused by outages.
 

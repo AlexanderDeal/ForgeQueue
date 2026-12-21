@@ -53,21 +53,21 @@ def cli(service: JobService, queue: InMemoryJobQueue) -> Cli:
 def dead_lettered_job(
     service: JobService, queue: InMemoryJobQueue, tmp_path: Path
 ) -> tuple[Job, str]:
-    """Dead-letter a job through the real worker path: its input is missing."""
+    """Dead-letter a job through the real worker path: its input is missing,
+    so every allowed attempt fails."""
     input_key = f"uploads/{uuid4()}.png"
     job = service.queue_job(service.create_job(input_key).id)
-    queue.enqueue(job.id, attempt=MAX_ATTEMPTS - 1)
-    message = queue.dequeue("worker-1")
-    assert message is not None
-    handle_message(
-        message,
-        service,
-        queue,
-        max_attempts=MAX_ATTEMPTS,
-        storage=LocalMediaStorage(tmp_path),
-        worker_name="worker-1",
-        sleep=lambda seconds: None,
-    )
+    queue.enqueue(job.id)
+    while (message := queue.dequeue("worker-1")) is not None:
+        handle_message(
+            message,
+            service,
+            queue,
+            max_attempts=MAX_ATTEMPTS,
+            storage=LocalMediaStorage(tmp_path),
+            worker_name="worker-1",
+            sleep=lambda seconds: None,
+        )
     assert service.get_job(job.id).status is JobStatus.DEAD_LETTERED
     return service.get_job(job.id), queue.dead_letters[-1].dead_letter_id
 
@@ -181,7 +181,8 @@ def test_replayed_job_completes_once_its_cause_is_fixed(
     )
 
     assert service.get_job(job.id).status is JobStatus.COMPLETED
-    assert len(service.get_attempts(job.id)) == 2
+    # Every allowed attempt failed before the replay, then one succeeded.
+    assert len(service.get_attempts(job.id)) == MAX_ATTEMPTS + 1
 
 
 @pytest.mark.parametrize("make_entry", [malformed_entry, missing_job_entry])
