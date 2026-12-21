@@ -5,7 +5,7 @@ from sqlalchemy import Engine, func, select, update
 from sqlalchemy.orm import Session
 
 from app.database_models import JobAttemptRecord, JobRecord
-from app.job_store import ABANDONED_ATTEMPT_ERROR
+from app.job_store import ABANDONED_ATTEMPT_ERROR, StaleAttemptError
 from app.models import AttemptOutcome, Job, JobAttempt, JobStatus
 
 
@@ -76,6 +76,40 @@ def _save_job(session: Session, job: Job) -> None:
     existing.created_at = record.created_at
     existing.updated_at = record.updated_at
     existing.replayed_after_attempt = record.replayed_after_attempt
+
+
+def _lock_job(session: Session, job_id: UUID) -> None:
+    # The job row first, then the attempt: start_attempt takes the same locks
+    # in the same order, so the two can never deadlock. SQLite has no row
+    # locks and ignores FOR UPDATE; it allows one writer at a time anyway.
+    if session.scalar(select(JobRecord.id).where(JobRecord.id == job_id).with_for_update()) is None:
+        raise KeyError(job_id)
+
+
+def _lock_attempt(session: Session, job_id: UUID, attempt_number: int) -> JobAttemptRecord:
+    record = session.scalar(
+        select(JobAttemptRecord)
+        .where(
+            JobAttemptRecord.job_id == job_id,
+            JobAttemptRecord.attempt_number == attempt_number,
+        )
+        .with_for_update()
+    )
+    if record is None:
+        raise KeyError((job_id, attempt_number))
+    return record
+
+
+def _lock_open_attempt(session: Session, job_id: UUID, attempt_number: int) -> None:
+    """Fence a write: go on only if the attempt is still open.
+
+    The attempt row stays locked until the transaction ends, so another
+    worker cannot close it as ABANDONED between this check and the write.
+    """
+    _lock_job(session, job_id)
+    record = _lock_attempt(session, job_id, attempt_number)
+    if record.outcome is not None:
+        raise StaleAttemptError(job_id, attempt_number, AttemptOutcome(record.outcome))
 
 
 def _finish_attempt(
@@ -166,11 +200,38 @@ class DatabaseJobStore:
         finished_at: datetime,
         error: str | None = None,
     ) -> None:
-        # One transaction: a KeyError or a crash before commit rolls back both.
+        # One transaction: a KeyError, a stale attempt or a crash before
+        # commit rolls back both.
         with Session(self._engine) as session:
             with session.begin():
+                _lock_open_attempt(session, job.id, attempt_number)
                 _save_job(session, job)
                 _finish_attempt(session, job.id, attempt_number, outcome, finished_at, error)
+
+    def update_job_for_attempt(self, job: Job, attempt_number: int) -> None:
+        with Session(self._engine) as session:
+            with session.begin():
+                _lock_open_attempt(session, job.id, attempt_number)
+                _save_job(session, job)
+
+    def close_attempt_if_open(
+        self,
+        job_id: UUID,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> AttemptOutcome:
+        with Session(self._engine) as session:
+            with session.begin():
+                _lock_job(session, job_id)
+                record = _lock_attempt(session, job_id, attempt_number)
+                if record.outcome is not None:
+                    return AttemptOutcome(record.outcome)
+                record.outcome = outcome.value
+                record.finished_at = finished_at
+                record.error = error
+                return outcome
 
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
         with Session(self._engine) as session:

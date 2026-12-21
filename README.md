@@ -92,7 +92,9 @@ failed attempt is retried with exponential backoff until
 those PostgreSQL rows, not from the queue message, so a crash cannot reset the
 count. A worker that dies mid-attempt leaves its attempt open; the next
 delivery marks it `ABANDONED` and counts it against the same budget. A job's
-final status and its attempt's outcome are saved in one transaction. When the
+final status and its attempt's outcome are saved in one transaction. A worker
+that stalls, is presumed dead and later wakes up cannot overwrite the result:
+its writes are accepted only while its attempt is still open. When the
 budget is used up, the job
 becomes `DEAD_LETTERED` and its message moves to the dead-letter stream with
 the error and attempt history. Messages for missing jobs and unparseable
@@ -245,7 +247,8 @@ python -m pytest
 
 Integration tests run against real PostgreSQL and Redis. They cover the
 Alembic migrations, database constraints, row locking, consumer-group
-delivery and reclaim, and the atomic dead-letter and replay operations. They
+delivery and reclaim, the atomic dead-letter and replay operations, and
+worker processes killed or frozen at each step of a job. They
 are skipped unless test servers are configured. To run them locally, start
 disposable containers and point the tests at them:
 
@@ -349,7 +352,9 @@ Dockerfile              Shared API and worker image
 - PostgreSQL and Redis cannot share one atomic transaction. A transactional
   outbox would close the gap between committing a job and publishing it.
 - A message idle for 60 seconds can be reclaimed from a worker that is still
-  running, which then counts as a crash. Leases with heartbeats would fix this.
+  running, which then counts as a crash. The outcome stays correct, because
+  the slow worker's late writes are rejected, but the work is done twice and a
+  retry is charged. Leases with heartbeats would make this rarer.
 - Retry backoff is a `sleep` in the worker, so a worker waiting to retry
   cannot process other jobs. A delayed-retry scheduler would remove this.
 - The main job stream is never trimmed, so acknowledged messages accumulate

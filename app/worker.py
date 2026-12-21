@@ -16,7 +16,7 @@ from app.job_queue import (
     RedisJobQueue,
 )
 from app.job_service import JobNotFoundError, JobService
-from app.job_store import ABANDONED_ATTEMPT_ERROR
+from app.job_store import ABANDONED_ATTEMPT_ERROR, StaleAttemptError
 from app.media_storage import MediaStorage, create_media_storage_from_env
 from app.models import AttemptOutcome, JobAttempt, JobStatus
 from app.redis_client import create_redis_client
@@ -143,6 +143,9 @@ def handle_message(
     try:
         output_key = output_key_for(job.input_key, job.id)
         service.process_job(job.id, storage, output_key, THUMBNAIL_SIZE, attempt=attempt)
+    except StaleAttemptError:
+        log_superseded(attempt)
+        return
     except Exception as exc:
         logger.exception(
             "job_failed job_id=%s attempt=%s attempt_number=%s",
@@ -151,9 +154,13 @@ def handle_message(
             attempt.attempt_number,
         )
         # process_job has usually recorded the failure already. This covers
-        # errors raised before it could, and rewrites the same outcome
-        # otherwise.
-        service.finish_attempt(attempt, AttemptOutcome.FAILED, str(exc))
+        # errors raised before it could. If the attempt was closed as
+        # ABANDONED instead, another worker owns the job now, and settling
+        # it here would undo that worker's outcome.
+        recorded = service.close_attempt_if_open(attempt, AttemptOutcome.FAILED, str(exc))
+        if recorded is AttemptOutcome.ABANDONED:
+            log_superseded(attempt)
+            return
         settle_failed_attempt(
             message,
             service,
@@ -170,6 +177,16 @@ def handle_message(
     queue.acknowledge(message.message_id)
     logger.info(
         "job_completed job_id=%s attempt_number=%s", job.id, attempt.attempt_number
+    )
+
+
+def log_superseded(attempt: JobAttempt) -> None:
+    # The message itself was reclaimed and settled by the worker that took
+    # over, so there is nothing to acknowledge or retry.
+    logger.warning(
+        "attempt_superseded job_id=%s attempt_number=%s",
+        attempt.job_id,
+        attempt.attempt_number,
     )
 
 

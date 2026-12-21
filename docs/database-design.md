@@ -71,6 +71,33 @@ completed job is never processed again. Starting an attempt and marking the
 job `PROCESSING` are still separate writes, but a crash between them is
 harmless: the next delivery closes the open attempt as `ABANDONED`.
 
+### Fencing late writes
+
+A worker that stalls for longer than the reclaim delay (a long pause, a
+suspended VM) is presumed dead. Another worker closes its attempt as
+`ABANDONED` and takes the job over. When the stalled worker wakes, it does not
+know this. Before fencing, a crash test showed what it did next: finishing
+late rewrote its `ABANDONED` attempt as `SUCCEEDED`, and failing late
+dead-lettered a job the other worker had already completed.
+
+The attempt number is now a fencing token. Every write a worker makes during
+an attempt (marking the job `PROCESSING`, then saving its final status with
+the attempt's outcome) runs in a transaction that first locks the job row and
+the attempt row and checks that the attempt is still open. If it is not, the
+store raises `StaleAttemptError`, writes nothing, and the worker stops without
+retrying or dead-lettering. Taking a job over always closes the old attempt,
+so "my attempt is still open" means "I still own this job".
+
+The row lock matters: without it, another worker could close the attempt
+between the check and the write. An integration test holds a fenced write
+open and checks that a takeover waits for it. Locks are taken job row first,
+then attempt row, in the same order `start_attempt` uses, so the two cannot
+deadlock.
+
+Not fenced: the stalled worker's upload, which writes the same bytes to the
+same key, and its Redis acknowledgement, which is a no-op because the
+worker that took over has already settled the message.
+
 ## Design decisions
 
 ### PostgreSQL owns state

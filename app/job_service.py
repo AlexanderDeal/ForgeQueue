@@ -90,6 +90,18 @@ class JobService:
             error,
         )
 
+    def close_attempt_if_open(
+        self, attempt: JobAttempt, outcome: AttemptOutcome, error: str | None = None
+    ) -> AttemptOutcome:
+        """Record the outcome unless one is recorded already; return the outcome now stored."""
+        return self._store.close_attempt_if_open(
+            attempt.job_id,
+            attempt.attempt_number,
+            outcome,
+            datetime.now(timezone.utc),
+            error,
+        )
+
     def get_attempts(self, job_id: UUID) -> list[JobAttempt]:
         return self._store.list_attempts(job_id)
 
@@ -149,7 +161,9 @@ class JobService:
 
         If attempt is given, the job's final state and the attempt's outcome
         are saved in one transaction, so a crash cannot leave a COMPLETED
-        job with its attempt still open.
+        job with its attempt still open. Every write is also fenced by the
+        attempt: if another worker has taken the job over meanwhile,
+        StaleAttemptError is raised and nothing is written.
 
         Each attempt works in its own temporary directory, removed afterwards
         whether or not it succeeds. The result is uploaded before the job is
@@ -159,7 +173,10 @@ class JobService:
         """
         job = self.get_job(job_id)
         job.transition_to(new_status=JobStatus.PROCESSING)
-        self._store.update_job(job)
+        if attempt is None:
+            self._store.update_job(job)
+        else:
+            self._store.update_job_for_attempt(job, attempt.attempt_number)
 
         try:
             with tempfile.TemporaryDirectory(prefix="forgequeue-") as work_dir:

@@ -1,10 +1,15 @@
 import io
+from collections.abc import Iterator
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from PIL import Image
+from sqlalchemy import create_engine
 
+import app.job_service as job_service_module
+from app.database_job_store import DatabaseJobStore
+from app.database_models import Base
 from app.dead_letter import DeadLetter, DeadLetterReason
 from app.job_queue import InMemoryJobQueue, MalformedMessageError, QueueMessage
 from app.job_service import JobService
@@ -772,3 +777,130 @@ def test_a_replayed_job_gets_a_fresh_set_of_attempts(
 
     assert service.get_job(job.id).status is JobStatus.COMPLETED
     assert [a.outcome for a in service.get_attempts(job.id)][-1] is AttemptOutcome.SUCCEEDED
+
+
+
+@pytest.fixture
+def db_service() -> Iterator[JobService]:
+    # The takeover tests use the real database store. The in-memory double
+    # hands callers its stored Job objects, so a change a late worker makes
+    # in memory would show up as if it had been written, hiding exactly the
+    # writes these tests are about.
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    yield JobService(DatabaseJobStore(engine))
+    engine.dispose()
+
+
+def take_over(service: JobService, job: Job, tmp_path: Path) -> None:
+    """Another worker decides the frozen one is dead and completes the job."""
+    service.abandon_open_attempts(job.id)
+    service.reset_to_queued(job.id)
+    rescue = service.start_attempt(job.id, "rescuer")
+    service.process_job(
+        job.id, LocalMediaStorage(tmp_path), f"results/{job.id}.png", (200, 200),
+        attempt=rescue,
+    )
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_a_worker_whose_job_was_taken_over_mid_attempt_changes_nothing(
+    db_service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_failure: bool,
+) -> None:
+    service = db_service
+    job = queued_job(service, valid_image(tmp_path))
+    real_thumbnail = job_service_module.create_thumbnail
+
+    def stall_then_resume(*args, **kwargs):
+        # The worker stalls here long enough to be presumed dead.
+        monkeypatch.setattr(job_service_module, "create_thumbnail", real_thumbnail)
+        take_over(service, job, tmp_path)
+        if late_failure:
+            raise RuntimeError("late failure")
+        return real_thumbnail(*args, **kwargs)
+
+    monkeypatch.setattr(job_service_module, "create_thumbnail", stall_then_resume)
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+    completed = service.get_job(job.id)
+
+    assert completed.status is JobStatus.COMPLETED
+    assert attempt_summary(service, job.id) == [
+        (1, WORKER_NAME, AttemptOutcome.ABANDONED, True),
+        (2, "rescuer", AttemptOutcome.SUCCEEDED, False),
+    ]
+    assert queue.messages == []
+    assert queue.dead_letters == []
+    assert sleep.calls == []
+
+
+def test_a_worker_whose_job_was_taken_over_before_it_started_work_changes_nothing(
+    db_service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = db_service
+    # The stall comes straight after the attempt is recorded, before the job
+    # is marked PROCESSING. The late PROCESSING write must not land.
+    job = queued_job(service, valid_image(tmp_path))
+    real_start = service.start_attempt
+
+    def start_then_stall(job_id, worker):
+        attempt = real_start(job_id, worker)
+        monkeypatch.setattr(service, "start_attempt", real_start)
+        take_over(service, job, tmp_path)
+        return attempt
+
+    monkeypatch.setattr(service, "start_attempt", start_then_stall)
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    assert service.get_job(job.id).status is JobStatus.COMPLETED
+    assert [a.outcome for a in service.get_attempts(job.id)] == [
+        AttemptOutcome.ABANDONED,
+        AttemptOutcome.SUCCEEDED,
+    ]
+    assert queue.messages == []
+    assert queue.dead_letters == []
+
+
+def test_a_late_processing_write_cannot_spoil_the_rescuing_attempt(
+    db_service: JobService,
+    queue: InMemoryJobQueue,
+    sleep: RecordingSleep,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = db_service
+    # The frozen worker wakes after the rescuer has taken the job over and
+    # started its attempt, but before the rescuer begins work. Its late
+    # PROCESSING write would make the rescuer's own start look invalid.
+    job = queued_job(service, valid_image(tmp_path))
+    real_start = service.start_attempt
+    rescue = []
+
+    def start_then_stall(job_id, worker):
+        attempt = real_start(job_id, worker)
+        monkeypatch.setattr(service, "start_attempt", real_start)
+        service.abandon_open_attempts(job.id)
+        service.reset_to_queued(job.id)
+        rescue.append(real_start(job.id, "rescuer"))
+        return attempt
+
+    monkeypatch.setattr(service, "start_attempt", start_then_stall)
+    handle(QueueMessage("m-1", job.id), service, queue, tmp_path, sleep)
+
+    service.process_job(
+        job.id, LocalMediaStorage(tmp_path), f"results/{job.id}.png", (200, 200),
+        attempt=rescue[0],
+    )
+    assert service.get_job(job.id).status is JobStatus.COMPLETED
+    assert [a.outcome for a in service.get_attempts(job.id)] == [
+        AttemptOutcome.ABANDONED,
+        AttemptOutcome.SUCCEEDED,
+    ]

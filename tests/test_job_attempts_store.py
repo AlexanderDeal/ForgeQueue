@@ -6,6 +6,7 @@ meaningful if it behaves like the real store.
 """
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -15,8 +16,13 @@ from sqlalchemy import create_engine
 
 from app.database_job_store import DatabaseJobStore
 from app.database_models import Base
-from app.job_store import ABANDONED_ATTEMPT_ERROR, JobStore, JobStoreProtocol
-from app.models import AttemptOutcome, Job
+from app.job_store import (
+    ABANDONED_ATTEMPT_ERROR,
+    JobStore,
+    JobStoreProtocol,
+    StaleAttemptError,
+)
+from app.models import AttemptOutcome, Job, JobStatus
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -209,3 +215,69 @@ def test_update_job_saves_where_the_current_retries_start(store: JobStoreProtoco
     store.update_job(job)
 
     assert store.get(job.id).replayed_after_attempt == 3
+
+
+def taken_over(store: JobStoreProtocol) -> Job:
+    """A job whose attempt 1 another worker has since closed as ABANDONED."""
+    job = saved_job(store)
+    store.start_attempt(job.id, "frozen-worker", T0)
+    store.abandon_open_attempts(job.id, T0 + timedelta(minutes=1))
+    return job
+
+
+def test_a_superseded_attempt_cannot_finish_the_job(store: JobStoreProtocol) -> None:
+    # Fencing: the attempt number is the token, and only an attempt that is
+    # still open may write. Another worker closing it revokes it.
+    job = taken_over(store)
+    late = Job(id=job.id, input_key=job.input_key, output_key="results/late.png")
+
+    with pytest.raises(StaleAttemptError):
+        store.update_job_and_finish_attempt(late, 1, AttemptOutcome.SUCCEEDED, T0)
+
+    assert store.get(job.id).output_key is None
+    [attempt] = store.list_attempts(job.id)
+    assert attempt.outcome is AttemptOutcome.ABANDONED
+
+
+def test_update_job_for_attempt_saves_only_while_the_attempt_is_open(
+    store: JobStoreProtocol,
+) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+    job.status = JobStatus.PROCESSING
+
+    store.update_job_for_attempt(job, 1)
+    assert store.get(job.id).status is JobStatus.PROCESSING
+
+    store.abandon_open_attempts(job.id, T0)
+    # The late worker holds its own copy of the job.
+    late = replace(job, status=JobStatus.FAILED)
+    with pytest.raises(StaleAttemptError):
+        store.update_job_for_attempt(late, 1)
+    assert store.get(job.id).status is JobStatus.PROCESSING
+
+
+def test_close_attempt_if_open_closes_once_and_reports_the_outcome(
+    store: JobStoreProtocol,
+) -> None:
+    job = saved_job(store)
+    store.start_attempt(job.id, "worker-a", T0)
+
+    first = store.close_attempt_if_open(job.id, 1, AttemptOutcome.FAILED, T0, "boom")
+    again = store.close_attempt_if_open(job.id, 1, AttemptOutcome.FAILED, T0, "other")
+
+    assert (first, again) == (AttemptOutcome.FAILED, AttemptOutcome.FAILED)
+    [attempt] = store.list_attempts(job.id)
+    assert attempt.error == "boom"
+
+
+def test_close_attempt_if_open_leaves_an_abandoned_attempt_alone(
+    store: JobStoreProtocol,
+) -> None:
+    job = taken_over(store)
+
+    outcome = store.close_attempt_if_open(job.id, 1, AttemptOutcome.FAILED, T0, "late")
+
+    assert outcome is AttemptOutcome.ABANDONED
+    [attempt] = store.list_attempts(job.id)
+    assert attempt.outcome is AttemptOutcome.ABANDONED

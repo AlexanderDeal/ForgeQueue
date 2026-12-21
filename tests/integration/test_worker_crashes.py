@@ -12,7 +12,8 @@ After recovery, every job must have:
 
 Each test starts the worker in its own process (tests/integration/
 crash_worker.py), which dies at the chosen step. A worker in this process
-then takes over, as a live worker would in production.
+then takes over, as a live worker would in production. The last test freezes
+the worker instead, lets another take its job over, then wakes it.
 """
 
 import io
@@ -35,7 +36,7 @@ from app.media_storage import LocalMediaStorage
 from app.models import JobStatus
 from app.worker import handle_message, output_key_for, poll_once
 from tests.conftest import TEST_REDIS_URL_ENV
-from tests.integration.crash_worker import CRASH_EXIT_CODE
+from tests.integration.crash_worker import CRASH_EXIT_CODE, FROZEN_EXIT_CODE
 
 ROOT = Path(__file__).resolve().parents[2]
 RECLAIM_AFTER_MS = 300
@@ -106,6 +107,35 @@ class Harness:
         # Anything else means the worker died some other way, or never
         # reached the step.
         assert result.returncode == CRASH_EXIT_CODE, result.stderr[-2000:]
+
+    def start_frozen(self, point: str, directory: Path, max_attempts: int) -> subprocess.Popen:
+        """Start a worker that takes the job, then freezes mid-work."""
+        directory.mkdir()
+        process = subprocess.Popen(
+            [sys.executable, "-m", "tests.integration.crash_worker", point, str(directory)],
+            cwd=ROOT,
+            env={
+                **self.env,
+                "FORGEQUEUE_WORKER_NAME": "frozen",
+                "FORGEQUEUE_MAX_ATTEMPTS": str(max_attempts),
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 30
+        while not (directory / "frozen").exists():
+            if process.poll() is not None or time.monotonic() > deadline:
+                process.kill()
+                raise AssertionError(process.communicate()[1][-2000:])
+            time.sleep(0.05)
+        return process
+
+    def wake(self, process: subprocess.Popen, directory: Path) -> str:
+        (directory / "resume").touch()
+        _, stderr = process.communicate(timeout=60)
+        assert process.returncode == FROZEN_EXIT_CODE, stderr[-2000:]
+        return stderr
 
     def recover(self, job_id: UUID, max_attempts: int = 3) -> None:
         """Run a healthy worker until the job is settled and the queue is empty."""
@@ -206,3 +236,25 @@ def test_a_crash_before_a_retry_is_enqueued_does_not_reset_the_retry_limit(
     assert harness.service.get_job(job_id).status is JobStatus.DEAD_LETTERED
     stats = harness.queue.stats()
     assert (stats.waiting, stats.in_progress, stats.dead_letters) == (0, 0, 1)
+
+
+@pytest.mark.parametrize("point", ["freeze_then_finish", "freeze_then_fail"])
+def test_a_worker_that_wakes_after_its_job_was_taken_over_changes_nothing(
+    harness: Harness, tmp_path: Path, point: str
+) -> None:
+    # Worker A stalls mid-work for longer than the reclaim delay, so worker B
+    # decides A is dead, takes the job over and completes it. Then A wakes up
+    # and carries on, unaware. Two attempts are allowed, so a late failure
+    # from A would be enough to dead-letter the job if it were believed.
+    job_id = harness.submit()
+    frozen = harness.start_frozen(point, tmp_path / "control", max_attempts=2)
+
+    time.sleep(RECLAIM_AFTER_MS / 1000 + 0.2)
+    harness.recover(job_id, max_attempts=2)
+    completed = harness.service.get_job(job_id)
+
+    harness.wake(frozen, tmp_path / "control")
+
+    # B's outcome stands: A's attempt stays ABANDONED and the job untouched.
+    harness.assert_completed_once(job_id, ["ABANDONED", "SUCCEEDED"])
+    assert harness.service.get_job(job_id).updated_at == completed.updated_at

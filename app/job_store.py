@@ -8,6 +8,21 @@ from app.models import AttemptOutcome, Job, JobAttempt
 ABANDONED_ATTEMPT_ERROR = "Worker stopped before recording an outcome"
 
 
+class StaleAttemptError(Exception):
+    """A write came from an attempt that is no longer open.
+
+    Another worker presumed this attempt's worker dead, closed the attempt as
+    ABANDONED and took the job over. The attempt number works as a fencing
+    token: once the attempt is closed, its worker may no longer write.
+    """
+
+    def __init__(self, job_id: UUID, attempt_number: int, outcome: AttemptOutcome) -> None:
+        super().__init__(f"attempt {attempt_number} of job {job_id} is already {outcome.value}")
+        self.job_id = job_id
+        self.attempt_number = attempt_number
+        self.outcome = outcome
+
+
 class JobStoreProtocol(Protocol):
     def add_job(self, job: Job) -> None:
         ...
@@ -50,8 +65,27 @@ class JobStoreProtocol(Protocol):
 
         Both happen or neither does, so a crash can never leave a finished
         job with its attempt still open. Raises KeyError, changing nothing,
-        if either does not exist.
+        if either does not exist, and StaleAttemptError, changing nothing,
+        if the attempt is no longer open.
         """
+        ...
+
+    def update_job_for_attempt(self, job: Job, attempt_number: int) -> None:
+        """Save the job only while the given attempt is still open.
+
+        Raises StaleAttemptError, changing nothing, if it is not.
+        """
+        ...
+
+    def close_attempt_if_open(
+        self,
+        job_id: UUID,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> AttemptOutcome:
+        """Record the outcome unless one is recorded already; return the outcome now stored."""
         ...
 
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
@@ -119,13 +153,43 @@ class JobStore:
         finished_at: datetime,
         error: str | None = None,
     ) -> None:
-        # Check both first, so a failure changes nothing.
+        # Check everything first, so a failure changes nothing.
         if job.id not in self._jobs:
             raise KeyError(job.id)
-        if not any(a.attempt_number == attempt_number for a in self._attempts.get(job.id, [])):
-            raise KeyError((job.id, attempt_number))
+        self._require_open(job.id, attempt_number)
         self.update_job(job)
         self.finish_attempt(job.id, attempt_number, outcome, finished_at, error)
+
+    def update_job_for_attempt(self, job: Job, attempt_number: int) -> None:
+        if job.id not in self._jobs:
+            raise KeyError(job.id)
+        self._require_open(job.id, attempt_number)
+        self.update_job(job)
+
+    def close_attempt_if_open(
+        self,
+        job_id: UUID,
+        attempt_number: int,
+        outcome: AttemptOutcome,
+        finished_at: datetime,
+        error: str | None = None,
+    ) -> AttemptOutcome:
+        current = self._find_attempt(job_id, attempt_number).outcome
+        if current is not None:
+            return current
+        self.finish_attempt(job_id, attempt_number, outcome, finished_at, error)
+        return outcome
+
+    def _find_attempt(self, job_id: UUID, attempt_number: int) -> JobAttempt:
+        for attempt in self._attempts.get(job_id, []):
+            if attempt.attempt_number == attempt_number:
+                return attempt
+        raise KeyError((job_id, attempt_number))
+
+    def _require_open(self, job_id: UUID, attempt_number: int) -> None:
+        outcome = self._find_attempt(job_id, attempt_number).outcome
+        if outcome is not None:
+            raise StaleAttemptError(job_id, attempt_number, outcome)
 
     def list_attempts(self, job_id: UUID) -> list[JobAttempt]:
         return [replace(attempt) for attempt in self._attempts.get(job_id, [])]

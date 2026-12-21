@@ -1,6 +1,7 @@
-"""Run the real worker, made to die at one chosen step.
+"""Run the real worker, made to die or freeze at one chosen step.
 
     python -m tests.integration.crash_worker <point>
+    python -m tests.integration.crash_worker <freeze point> <directory>
 
 os._exit ends the process at once: no finally blocks, no clean shutdown, no
 acknowledgement. To PostgreSQL and Redis that looks like kill -9 or a power
@@ -10,6 +11,8 @@ at the boundary where the worker calls it.
 
 import os
 import sys
+import time
+from pathlib import Path
 
 import app.job_service as job_service
 import app.worker as worker
@@ -19,6 +22,8 @@ from app.media_storage import LocalMediaStorage
 from app.models import AttemptOutcome
 
 CRASH_EXIT_CODE = 86
+FROZEN_EXIT_CODE = 87
+FREEZE_POINTS = ("freeze_then_finish", "freeze_then_fail")
 
 
 def die(*_: object, **__: object) -> None:
@@ -76,6 +81,43 @@ def install(point: str) -> None:
         raise SystemExit(f"unknown crash point {point!r}")
 
 
+def install_freeze(point: str, directory: Path) -> None:
+    """Freeze mid-work until the test wakes the worker, then handle one message.
+
+    The worker writes directory/frozen and waits for directory/resume, as a
+    process stalled by a long pause would. It then finishes the thumbnail, or
+    fails, and exits once that message is handled.
+    """
+    real_thumbnail = job_service.create_thumbnail
+
+    def frozen_thumbnail(*args, **kwargs):
+        (directory / "frozen").touch()
+        deadline = time.monotonic() + 60
+        while not (directory / "resume").exists():
+            if time.monotonic() > deadline:
+                os._exit(1)
+            time.sleep(0.05)
+        if point == "freeze_then_fail":
+            fail()
+        return real_thumbnail(*args, **kwargs)
+
+    job_service.create_thumbnail = frozen_thumbnail
+    handle_message = worker.handle_message
+
+    def handle_once(*args, **kwargs):
+        try:
+            handle_message(*args, **kwargs)
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(FROZEN_EXIT_CODE)
+
+    worker.handle_message = handle_once
+
+
 if __name__ == "__main__":
-    install(sys.argv[1])
+    if sys.argv[1] in FREEZE_POINTS:
+        install_freeze(sys.argv[1], Path(sys.argv[2]))
+    else:
+        install(sys.argv[1])
     worker.run_worker()

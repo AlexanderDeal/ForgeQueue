@@ -208,11 +208,11 @@ and attempt history.
 
 - **Slow workers look like crashes.** A message idle for 60 seconds can be
   reclaimed from a worker that is still running. The new worker closes the
-  running attempt as `ABANDONED` and charges a retry. Leases with heartbeats
-  would fix this.
-- **Attempt rows and job status use separate transactions.** A crash between
-  them can briefly leave the two out of step, for example an attempt left
-  open after its job completed.
+  running attempt as `ABANDONED` and charges a retry. The slow worker's late
+  writes are then rejected, so the outcome stays correct, but the work is
+  done twice. Leases with heartbeats would make this rarer; they would not
+  remove the need for the fence, since a lease can also expire while its
+  holder is stalled.
 - **Replay and job creation still cross two systems.** Replay recovers from a
   crash between its PostgreSQL and Redis steps when it is run again, but
   only if an operator runs it again. A transactional outbox would make
